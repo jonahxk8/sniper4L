@@ -8,7 +8,7 @@ import { UserRest } from './rest.js';
 import { startHealthServer } from './health.js';
 import { runningGuildIds, stopSniper } from './sniper.js';
 import { acknowledgeError } from './errors.js';
-import { getTagConfig } from './database.js';
+import { getTagConfig, flushDatabase } from './database.js';
 import { colors, makeEmbed } from './ui.js';
 import { reconcileGuild, reconcileGuildMember } from './tagReconcile.js';
 
@@ -121,6 +121,7 @@ async function shutdown(signal) {
   for (const guildId of runningGuildIds()) stopSniper(guildId);
   health?.close();
   await client.destroy().catch(() => {});
+  flushDatabase();
   process.exit(0);
 }
 

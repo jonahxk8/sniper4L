@@ -1,13 +1,102 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import initSqlJs from 'sql.js';
 import { dataDirPath } from './store.js';
 
 fs.mkdirSync(dataDirPath, { recursive: true });
-export const db = new Database(path.join(dataDirPath, 'bot.sqlite'));
-db.pragma('journal_mode = WAL');
-db.pragma('busy_timeout = 5000');
-db.pragma('foreign_keys = ON');
+
+const databaseFile = path.join(dataDirPath, 'bot.sqlite');
+const SQL = await initSqlJs();
+const existingFile = fs.existsSync(databaseFile) ? fs.readFileSync(databaseFile) : null;
+const sqlite = existingFile ? new SQL.Database(existingFile) : new SQL.Database();
+let dirty = false;
+let persistTimer = null;
+
+function persistDatabase() {
+  if (!dirty) return;
+  const temporaryFile = `${databaseFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temporaryFile, Buffer.from(sqlite.export()), { mode: 0o600 });
+  fs.renameSync(temporaryFile, databaseFile);
+  dirty = false;
+}
+
+function markDirty() {
+  dirty = true;
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      persistDatabase();
+    } catch (error) {
+      console.error('[database]', { action: 'persist', outcome: 'failed', error: error.message });
+      markDirty();
+    }
+  }, 250);
+  persistTimer.unref();
+}
+
+function bindValues(args) {
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    return Object.fromEntries(Object.entries(args[0]).map(([key, value]) => [`@${key.replace(/^[@:$]/, '')}`, value]));
+  }
+  return args;
+}
+
+function rowsFromStatement(statement) {
+  const rows = [];
+  while (statement.step()) {
+    rows.push(statement.getAsObject());
+  }
+  return rows;
+}
+
+export const db = {
+  exec(sql) {
+    sqlite.exec(sql);
+    markDirty();
+  },
+  prepare(sql) {
+    return {
+      all(...args) {
+        const statement = sqlite.prepare(sql);
+        try {
+          if (args.length) statement.bind(bindValues(args));
+          return rowsFromStatement(statement);
+        } finally {
+          statement.free();
+        }
+      },
+      get(...args) {
+        const statement = sqlite.prepare(sql);
+        try {
+          if (args.length) statement.bind(bindValues(args));
+          return statement.step() ? statement.getAsObject() : undefined;
+        } finally {
+          statement.free();
+        }
+      },
+      run(...args) {
+        sqlite.run(sql, bindValues(args));
+        const changes = sqlite.getRowsModified();
+        markDirty();
+        return { changes };
+      },
+    };
+  },
+  flush: persistDatabase,
+  close() {
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = null;
+    persistDatabase();
+    sqlite.close();
+  },
+};
+
+export function flushDatabase() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = null;
+  persistDatabase();
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS guild_tag_config (

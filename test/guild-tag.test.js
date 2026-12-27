@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EmbedBuilder } from 'discord.js';
 import {
   BADGE_NAMES,
   badgeName,
@@ -15,7 +14,7 @@ import {
 } from '../src/guildTag.js';
 import { normalizeHex, makeEmbed } from '../src/ui.js';
 import { mapError, BotError } from '../src/errors.js';
-import { ownsTagPanel } from '../src/commands/tag.js';
+import { ownsTagPanel } from '../src/panel.js';
 
 test('badge table covers types 0 through 40 and unknowns degrade', () => {
   assert.equal(Object.keys(BADGE_NAMES).length, 41);
@@ -109,7 +108,7 @@ test('embed construction stays within Discord field and description limits', () 
 test('tag member database tracks bot grant source', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'server-bot-'));
   process.env.DATA_DIR = dir;
-  const database = await import(`../src/database.js?test=${Date.now()}`);
+  const database = await import('../src/database.js');
   database.upsertTagMember('100', '200', {
     identityGuildId: '100',
     tag: 'TAG',
@@ -129,5 +128,6 @@ test('tag member database tracks bot grant source', async () => {
   });
   assert.equal(database.getTagMember('100', '200').reward_granted_by_bot, 0);
   database.db.close();
+  assert.ok(fs.statSync(path.join(dir, 'bot.sqlite')).size > 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });

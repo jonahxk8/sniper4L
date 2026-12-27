@@ -28,6 +28,7 @@ Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcil
 
 ## Notes
 - Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
+- SQLite runs through a WebAssembly build, so Railway install does not require Python or a native compiler.
 - A bot account cannot set tags or vanity URLs; vanity claims require the configured user token and server feature support.
 - Required intent: Server Members for reconciliation.
 - Required permissions: Manage Server for configuration and vanity operations, Manage Roles for reward-role changes.

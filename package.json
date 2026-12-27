@@ -11,8 +11,8 @@
     "lint": "find src test -type f \\( -name '*.js' -o -name '*.json' \\) -print0 | xargs -0 -n1 node --check"
   },
   "dependencies": {
-    "better-sqlite3": "^13.2.0",
     "discord.js": "^14.16.3",
-    "dotenv": "^16.4.5"
+    "dotenv": "^16.4.5",
+    "sql.js": "^1.17.0"
   }
 }
