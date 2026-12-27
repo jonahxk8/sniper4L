@@ -1,6 +1,6 @@
 import { Collection } from 'discord.js';
 import { getTagConfig, getTagMember, upsertTagConfig, upsertTagMember } from './database.js';
-import { badgeName, parseBadgeHash, primaryGuildState, readPrimaryGuild, renderTemplate, tagTransition } from './guildTag.js';
+import { badgeName, buildAdoptionMessage, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
 
@@ -109,7 +109,7 @@ async function reconcileMember(client, guild, member) {
       if (config.adoption_message) {
         const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);
         if (channel?.isTextBased()) {
-          const text = renderTemplate(config.adoption_message, {
+          const text = buildAdoptionMessage(config.adoption_message, {
             user: fresh,
             userMention: `<@${fresh.id}>`,
             userName: fresh.displayName,
@@ -117,7 +117,12 @@ async function reconcileMember(client, guild, member) {
             badge: badgeName(parsed.badgeType),
             server: guild.name,
           });
-          if (text) await channel.send(text).catch(() => {});
+          if (text) {
+            await channel.send({
+              content: text,
+              allowedMentions: { parse: [], users: [fresh.id], roles: [] },
+            }).catch(() => {});
+          }
         }
       }
       if (config.log_adopt_drop) {

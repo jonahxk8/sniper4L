@@ -255,7 +255,7 @@ export async function handleTagComponent(interaction, client) {
     return;
   } else if (action === 'message') {
     const modal = new ModalBuilder().setCustomId(`tag-modal:${guildId}:${interaction.user.id}:message`).setTitle('Adoption message');
-    const input = new TextInputBuilder().setCustomId('message').setLabel('Message').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000).setValue(config.adoption_message ?? 'Welcome {user.mention} to the {tag} community!');
+    const input = new TextInputBuilder().setCustomId('message').setLabel('Message').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(2000).setValue(config.adoption_message ?? 'We appreciate you wearing {tag}, {user.mention}!');
     modal.addComponents(new ActionRowBuilder().addComponents(input));
     await interaction.showModal(modal);
     return;

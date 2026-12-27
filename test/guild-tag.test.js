@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   BADGE_NAMES,
   badgeName,
+  buildAdoptionMessage,
   parseBadgeHash,
   primaryGuildState,
   readPrimaryGuild,
@@ -15,6 +16,7 @@ import {
 import { normalizeHex, makeEmbed } from '../src/ui.js';
 import { mapError, BotError } from '../src/errors.js';
 import { ownsTagPanel } from '../src/panel.js';
+import { ApiError, getRetryAfterMs, UserRest } from '../src/rest.js';
 
 test('badge table covers types 0 through 40 and unknowns degrade', () => {
   assert.equal(Object.keys(BADGE_NAMES).length, 41);
@@ -61,19 +63,27 @@ test('adoption and drop transitions are confirmed only on boolean state changes'
 
 test('adoption templates render placeholders and bad input safely', () => {
   const context = {
-    user: { toString: () => '<@123>' },
-    userMention: '<@123>',
+    user: { toString: () => '<@123456789012345678>' },
+    userMention: '<@123456789012345678>',
     userName: 'Alice',
     tag: 'SPC',
     badge: 'Sword',
     server: 'Example',
   };
   assert.equal(
-    renderTemplate('{user.name} joined {server} with {tag} {badge}', context),
-    'Alice joined Example with SPC Sword',
+    renderTemplate('{user} / {user.mention} / {user.name} joined {server} with {tag} {badge}', context),
+    '<@123456789012345678> / <@123456789012345678> / Alice joined Example with SPC Sword',
   );
   assert.equal(renderTemplate(null, context), '');
   assert.equal(renderTemplate('ok\nbad', context), 'ok bad');
+  assert.equal(
+    buildAdoptionMessage('thx for wearing {tag}, {user.mention}', context),
+    'Thanks for repping Example! thx for wearing SPC, <@123456789012345678>',
+  );
+  assert.equal(
+    buildAdoptionMessage('Thanks for repping {server}, {user.mention}!', context),
+    'Thanks for repping Example, <@123456789012345678>!',
+  );
 });
 
 test('error mapping covers known and unknown errors', () => {
@@ -119,6 +129,35 @@ test('tag member database tracks bot grant source', async () => {
     wearingState: 'wearing',
     wearingSince: 123,
     rewardGrantedByBot: true,
+  });
+
+  test('vanity REST honors the full server retry delay and never retries a mutation', async () => {
+    const headers = new Headers({ 'retry-after': '0.5', 'x-ratelimit-reset-after': '0.75' });
+    assert.equal(getRetryAfterMs(headers, { retry_after: 0.25 }), 750);
+    assert.equal(getRetryAfterMs(new Headers({ 'retry-after': '0' }), {}), 0);
+
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return new Response(JSON.stringify({ retry_after: 0.01, global: true }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
+      });
+    };
+    try {
+      const rest = new UserRest(() => 'test-token');
+      await assert.rejects(rest.setVanity('100', 'sample'), (error) => {
+        assert.ok(error instanceof ApiError);
+        assert.equal(error.status, 429);
+        assert.equal(error.global, true);
+        assert.ok(error.retryAfterMs >= 10);
+        return true;
+      });
+      assert.equal(calls, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
   assert.equal(database.getTagMember('100', '200').reward_granted_by_bot, 1);
   database.upsertTagMember('100', '200', {

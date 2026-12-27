@@ -72,19 +72,33 @@ export function primaryGuildState(primary, guildId) {
 export function renderTemplate(template, context) {
   if (typeof template !== 'string') return '';
   const values = {
-    '{user}': context.user?.toString?.() ?? context.userName ?? '',
+    '{user}': context.userMention ?? context.user?.toString?.() ?? context.userName ?? '',
     '{user.mention}': context.userMention ?? '',
     '{user.name}': context.userName ?? '',
     '{tag}': context.tag ?? '',
     '{badge}': context.badge ?? '',
     '{server}': context.server ?? '',
   };
-  let rendered = template.slice(0, 2000);
-  for (const [key, value] of Object.entries(values)) {
-    const safe = String(value).replace(/[@<>]/g, (char) => ({ '@': '\\@', '<': '\\<', '>': '\\>' })[char]);
-    rendered = rendered.split(key).join(safe);
-  }
-  return rendered.replace(/[\r\n]/g, ' ').slice(0, 2000);
+  const placeholders = /\{user\.mention\}|\{user\.name\}|\{user\}|\{tag\}|\{badge\}|\{server\}/g;
+  return template.slice(0, 2000)
+    .replace(placeholders, (placeholder) => {
+      const value = String(values[placeholder]);
+      if (placeholder === '{user}' || placeholder === '{user.mention}') {
+        const mention = /^<@!?(\d{1,20})>$/.exec(value);
+        return mention ? `<@${mention[1]}>` : value.replace(/[<>]/g, '');
+      }
+      return value;
+    })
+    .replace(/[\r\n]/g, ' ')
+    .slice(0, 2000);
+}
+
+export function buildAdoptionMessage(template, context) {
+  const message = renderTemplate(template, context);
+  if (!message) return '';
+  if (/thanks? for repping/i.test(message)) return message;
+  const thanks = renderTemplate('Thanks for repping {server}!', context);
+  return `${thanks} ${message}`.slice(0, 2000);
 }
 
 export function tagTransition(previousState, nextState) {

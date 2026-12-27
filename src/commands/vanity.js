@@ -7,12 +7,12 @@ import { config } from '../store.js';
 
 export const data = new SlashCommandBuilder()
   .setName('vanity')
-  .setDescription('Vanity URL sniper')
-  .addSubcommand((s) => s.setName('start').setDescription('Watch a code and claim it the moment it frees up')
+  .setDescription('Vanity URL watch')
+  .addSubcommand((s) => s.setName('start').setDescription('Watch a code with conservative polling')
     .addStringOption((o) => o.setName('code').setDescription('The vanity code').setRequired(true))
-    .addIntegerOption((o) => o.setName('interval').setDescription('Poll interval in seconds (default 3)').setMinValue(1).setMaxValue(60)))
-  .addSubcommand((s) => s.setName('stop').setDescription('Stop the sniper'))
-  .addSubcommand((s) => s.setName('status').setDescription('Show sniper status'));
+    .addIntegerOption((o) => o.setName('interval').setDescription('Poll interval in seconds (default 60, min 60)').setMinValue(60).setMaxValue(3600)))
+  .addSubcommand((s) => s.setName('stop').setDescription('Stop the vanity watch'))
+  .addSubcommand((s) => s.setName('status').setDescription('Show vanity watch status'));
 
 export async function execute(interaction, client) {
   const sub = interaction.options.getSubcommand();
@@ -31,18 +31,18 @@ export async function execute(interaction, client) {
       throw new BotError('MISSING_PERMISSION', 'Missing permission: Manage Server.');
     }
     if (!config.token) throw new BotError('NO_TOKEN', 'No user token is configured. Run /token set first.');
-    const interval = interaction.options.getInteger('interval') ?? 3;
+    const interval = interaction.options.getInteger('interval') ?? 60;
     startSniper(client, { guildId: interaction.guildId, code, channelId: interaction.channelId, intervalMs: interval * 1000 });
     return interaction.editReply({
       embeds: [makeEmbed(client, {
-        title: 'Vanity sniper started',
-        description: `Watching \`${code}\`.`,
+        title: 'Vanity watch started',
+        description: `Watching \`${code}\` with conservative polling. A rate limit or failed update stops the watch; it will not retry a vanity update.`,
         accent: colors.success,
         fields: [
-          { name: 'Poll interval', value: `~${interval}s`, inline: true },
+          { name: 'Poll interval', value: `${interval}s`, inline: true },
           { name: 'Result channel', value: `<#${interaction.channelId}>`, inline: true },
         ],
-        footer: 'Vanity sniper',
+        footer: 'Vanity watch',
       })],
     });
   }
@@ -51,8 +51,8 @@ export async function execute(interaction, client) {
     const stopped = stopSniper(interaction.guildId);
     return interaction.editReply({
       embeds: [makeEmbed(client, {
-        title: stopped ? 'Vanity sniper stopped' : 'Nothing running',
-        description: stopped ? 'The active watch was cancelled.' : 'No vanity sniper is active for this server.',
+        title: stopped ? 'Vanity watch stopped' : 'Nothing running',
+        description: stopped ? 'The active watch was cancelled.' : 'No vanity watch is active for this server.',
         accent: stopped ? colors.warning : colors.info,
       })],
     });
@@ -60,20 +60,21 @@ export async function execute(interaction, client) {
 
   const info = sniperInfo(interaction.guildId);
   if (!info) {
-    return interaction.editReply({ embeds: [makeEmbed(client, { title: 'Vanity sniper idle', description: 'No vanity sniper is active.', accent: colors.info })] });
+    return interaction.editReply({ embeds: [makeEmbed(client, { title: 'Vanity watch idle', description: 'No vanity watch is active.', accent: colors.info })] });
   }
   const secs = Math.round((Date.now() - info.startedAt) / 1000);
   return interaction.editReply({
     embeds: [makeEmbed(client, {
-      title: 'Vanity sniper status',
+      title: 'Vanity watch status',
       description: `Watching \`${info.code}\`.`,
       accent: colors.info,
       fields: [
         { name: 'Checks', value: String(info.attempts), inline: true },
         { name: 'Elapsed', value: `${secs}s`, inline: true },
+        { name: 'Poll interval', value: `${Math.round(info.intervalMs / 1000)}s`, inline: true },
         { name: 'Last error', value: info.lastError ?? 'None', inline: false },
       ],
-      footer: 'Vanity sniper',
+      footer: 'Vanity watch',
     })],
   });
 }

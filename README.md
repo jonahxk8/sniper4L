@@ -24,7 +24,7 @@ Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcil
 
 ## Vanity sniper
 
-`/vanity start` watches an available vanity code and stops safely after a successful claim or rejected user token. `/vanity status` and `/vanity stop` manage the active watch. The stored user token is used only for authenticated Discord API requests; never paste it into chat or logs.
+`/vanity start` watches a code with a minimum 60-second interval. API `Retry-After` values are honored without a short cap; rate-limited watches stop rather than repeatedly retrying. Vanity updates are attempted once only, and a failed update ends the watch. `/vanity status` and `/vanity stop` manage it.
 
 ## Notes
 - Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
