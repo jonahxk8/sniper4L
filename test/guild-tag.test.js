@@ -17,6 +17,7 @@ import { normalizeHex, makeEmbed } from '../src/ui.js';
 import { mapError, BotError } from '../src/errors.js';
 import { ownsTagPanel } from '../src/panel.js';
 import { ApiError, getRetryAfterMs, UserRest } from '../src/rest.js';
+import { updateVanityOnce } from '../src/sniper.js';
 
 test('badge table covers types 0 through 40 and unknowns degrade', () => {
   assert.equal(Object.keys(BADGE_NAMES).length, 41);
@@ -144,6 +145,21 @@ test('tag member database tracks bot grant source', async () => {
       return new Response(JSON.stringify({ retry_after: 0.01, global: true }), {
         status: 429,
         headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
+      });
+
+      test('vanity changes use one official bot REST update', async () => {
+        const calls = [];
+        const client = {
+          rest: {
+            async patch(route, options) {
+              calls.push({ route, options });
+            },
+          },
+        };
+        await updateVanityOnce(client, '123456789012345678', 'wild');
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].route, '/guilds/123456789012345678/vanity-url');
+        assert.deepEqual(calls[0].options.body, { code: 'wild' });
       });
     };
     try {

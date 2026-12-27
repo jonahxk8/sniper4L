@@ -1,4 +1,4 @@
-import { SlashCommandBuilder } from 'discord.js';
+import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { startSniper, stopSniper, sniperInfo } from '../sniper.js';
 import { BotError } from '../errors.js';
 import { colors, makeEmbed } from '../ui.js';
@@ -6,8 +6,8 @@ import { checkManageGuild } from '../permissions.js';
 
 export const data = new SlashCommandBuilder()
   .setName('vanity')
-  .setDescription('Read-only vanity URL watch')
-  .addSubcommand((s) => s.setName('start').setDescription('Watch a code without changing server settings')
+  .setDescription('Vanity URL watcher and claim')
+  .addSubcommand((s) => s.setName('start').setDescription('Watch a code and claim it once Discord reports it unclaimed')
     .addStringOption((o) => o.setName('code').setDescription('The vanity code').setRequired(true))
     .addIntegerOption((o) => o.setName('interval').setDescription('Poll interval in seconds (default 60, min 60)').setMinValue(60).setMaxValue(3600)))
   .addSubcommand((s) => s.setName('stop').setDescription('Stop the vanity watch'))
@@ -23,17 +23,23 @@ export async function execute(interaction, client) {
     if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
     const code = interaction.options.getString('code', true).trim();
     if (!/^[a-zA-Z0-9-_]{2,32}$/.test(code)) throw new BotError('BAD_INPUT', 'Use a vanity code of 2-32 letters, digits, hyphen, or underscore.');
+    if (!interaction.guild.features.includes('VANITY_URL')) {
+      throw new BotError('VANITY_UNAVAILABLE', 'This server does not have a vanity URL slot.');
+    }
+    if (!interaction.guild.members.me?.permissions.has(PermissionFlagsBits.ManageGuild)) {
+      throw new BotError('MISSING_PERMISSION', 'The bot needs Manage Server to update this vanity URL.');
+    }
     const interval = interaction.options.getInteger('interval') ?? 60;
     startSniper(client, { guildId: interaction.guildId, code, channelId: interaction.channelId, intervalMs: interval * 1000 });
     return interaction.editReply({
       embeds: [makeEmbed(client, {
         title: 'Vanity watch started',
-        description: `Watching \`${code}\` read-only. This watch cannot change a server vanity URL.`,
+        description: `Watching \`${code}\`. If Discord reports no active invite for it, the bot will submit one vanity update and stop.`,
         accent: colors.success,
         fields: [
           { name: 'Poll interval', value: `${interval}s`, inline: true },
           { name: 'Result channel', value: `<#${interaction.channelId}>`, inline: true },
-          { name: 'Mode', value: 'Read-only', inline: true },
+          { name: 'Mode', value: 'Auto-claim once', inline: true },
         ],
         footer: 'Vanity watch',
       })],

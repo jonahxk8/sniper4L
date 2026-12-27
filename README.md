@@ -24,7 +24,7 @@ Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcil
 
 ## Vanity sniper
 
-`/vanity start` watches a code with a minimum 60-second interval. It is read-only and never changes a server vanity URL. API `Retry-After` values are honored; rate-limited watches stop rather than repeatedly retrying. `/vanity status` and `/vanity stop` manage it.
+`/vanity start` watches a code with a minimum 60-second interval. If Discord reports that no active invite exists for it, the bot makes one update attempt using its bot credentials and stops. Discord.js handles 429 responses using Discord's retry guidance; the watcher does not repeatedly submit claims. `/vanity status` and `/vanity stop` manage it.
 
 ## Notes
 - Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.

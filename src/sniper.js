@@ -1,3 +1,4 @@
+import { Routes } from 'discord.js';
 import { makeEmbed, colors } from './ui.js';
 
 const running = new Map();
@@ -5,6 +6,13 @@ const running = new Map();
 export function isSniperRunning(guildId) { return running.has(guildId); }
 export function sniperInfo(guildId) { return running.get(guildId) ?? null; }
 export function runningGuildIds() { return [...running.keys()]; }
+
+export function updateVanityOnce(client, guildId, code) {
+  return client.rest.patch(Routes.guildVanityUrl(guildId), {
+    body: { code },
+    reason: 'Vanity watch explicitly started by a server manager',
+  });
+}
 
 export function stopSniper(guildId) {
   const state = running.get(guildId);
@@ -55,12 +63,7 @@ async function tick(client, state) {
       return;
     }
     if (e.status === 404) {
-      await finish(
-        client,
-        state,
-        `No active invite was found for \`${state.code}\`. The watch stopped without changing this server's vanity URL; verify the code manually in Server Settings.`,
-        colors.info,
-      );
+      await claim(client, state);
       return;
     } else {
       state.consecutiveErrors++;
@@ -68,6 +71,19 @@ async function tick(client, state) {
   }
   const backoff = Math.min(state.intervalMs * (2 ** Math.min(state.consecutiveErrors, 5)), 30 * 60 * 1000);
   schedule(client, state, backoff + Math.floor(Math.random() * Math.min(5000, backoff * 0.1)));
+}
+
+async function claim(client, state) {
+  try {
+    await updateVanityOnce(client, state.guildId, state.code);
+    await finish(client, state, `Set this server's vanity URL to \`discord.gg/${state.code}\` after ${state.attempts} checks.`);
+  } catch (error) {
+    state.lastError = error.message;
+    const message = error.status === 429
+      ? 'Discord rate-limited the vanity update. The watch stopped; Discord.js honored the server retry delay and no further claim attempts will be made.'
+      : `Discord rejected the vanity update${error.status ? ` with HTTP ${error.status}` : ''}. The watch stopped without retrying. Check the bot's Manage Server permission and the server's vanity eligibility.`;
+    await finish(client, state, message, error.status === 429 ? colors.warning : colors.error);
+  }
 }
 
 async function finish(client, state, message, accent = colors.success) {
