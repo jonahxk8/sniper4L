@@ -1,5 +1,6 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { config, setToken, clearToken } from '../store.js';
+import { colors, makeEmbed } from '../ui.js';
 
 export const data = new SlashCommandBuilder()
   .setName('token')
@@ -15,32 +16,37 @@ export async function execute(interaction, client) {
 
   if (sub === 'set') {
     const value = interaction.options.getString('value', true).trim().replace(/^Bot\s+/i, '');
-    if (value.length < 20) return interaction.editReply('That does not look like a token.');
+    if (value.length < 20) {
+      return interaction.editReply({ embeds: [makeEmbed(client, { title: 'Invalid token', description: 'The supplied value is too short to be a token.', accent: colors.error })] });
+    }
     const previous = config.token;
     setToken(value);
     try {
       const me = await client.userRest.me();
-      await interaction.editReply(`Stored. Authenticated as **${me.username}** (\`${me.id}\`).`);
-      if (config.autoEnabled && config.guildId) client.restartAuto();
+      await interaction.editReply({ embeds: [makeEmbed(client, {
+        title: 'Token stored',
+        description: `Authenticated as **${me.username}**.`,
+        accent: colors.success,
+        fields: [{ name: 'User ID', value: me.id, inline: true }],
+      })] });
     } catch (e) {
       if (previous) setToken(previous); else clearToken();
-      await interaction.editReply(`Token rejected: ${e.message}`);
+      await interaction.editReply({ embeds: [makeEmbed(client, { title: 'Token rejected', description: 'Discord did not accept the stored token.', accent: colors.error })] });
     }
     return;
   }
 
   if (sub === 'check') {
-    if (!config.token) return interaction.editReply('No token stored.');
+    if (!config.token) return interaction.editReply({ embeds: [makeEmbed(client, { title: 'No token stored', description: 'Run /token set to add one.', accent: colors.warning })] });
     try {
       const me = await client.userRest.me();
-      await interaction.editReply(`Valid. Authenticated as **${me.username}** (\`${me.id}\`).`);
+      await interaction.editReply({ embeds: [makeEmbed(client, { title: 'Token valid', description: `Authenticated as **${me.username}**.`, accent: colors.success, fields: [{ name: 'User ID', value: me.id, inline: true }] })] });
     } catch (e) {
-      await interaction.editReply(`Token is dead: ${e.message}`);
+      await interaction.editReply({ embeds: [makeEmbed(client, { title: 'Token is dead', description: 'Discord rejected the stored token.', accent: colors.error })] });
     }
     return;
   }
 
   clearToken();
-  client.restartAuto();
-  await interaction.editReply('Token cleared.');
+  await interaction.editReply({ embeds: [makeEmbed(client, { title: 'Token cleared', description: 'The stored user token was removed.', accent: colors.success })] });
 }

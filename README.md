@@ -1,11 +1,12 @@
-# Tag bot
+# Server Bot
 
 ## Local
 1. Create an app at https://discord.com/developers/applications, add a bot, copy the token to `BOT_TOKEN`.
-2. Invite it with `bot` and `applications.commands`, granting Manage Server.
-3. Put your user ID in `OWNER_ID`.
-4. `npm install && npm start`
-5. `/token set` with a token from the web client.
+2. Enable the Server Members Intent for member reconciliation.
+3. Invite it with `bot`, `applications.commands`, and `Manage Roles`/`Manage Server` permissions.
+4. Put your user ID in `OWNER_ID`.
+5. `npm install && npm start`
+6. `/token set` with a token from the web client for vanity URL operations.
 
 ## Railway
 1. Add a volume mounted at `/data`.
@@ -13,8 +14,21 @@
 3. Generate a domain so `/health` resolves.
 4. Deploy, then run `/token set` once.
 
+## Server Tags
+
+Run `/tag config` as a server administrator. The bot can detect members wearing this server's Guild Tag, grant a configured reward role, send adoption messages, and log adopt/drop events.
+
+The bot cannot create or change a server's tag and cannot force anyone to wear one. Tag changes in Server Settings must be re-adopted by members. Owners need 3 Server Boosts in the Server Tags perk. Extra badge packs require additional boosts: Pet 3, Plant 3, Creepy Crawlies 2, and Flex 5. Legacy badge types remain visible for members who have them.
+
+Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcile the whole guild. Unknown or missing `primary_guild` data is not treated as a removed tag.
+
+## Vanity sniper
+
+`/vanity start` watches an available vanity code and stops safely after a successful claim or rejected user token. `/vanity status` and `/vanity stop` manage the active watch. The stored user token is used only for authenticated Discord API requests; never paste it into chat or logs.
+
 ## Notes
-- Without the volume, token and config are lost every deploy.
-- Tag icon and color need the tag feature unlocked (boost tier).
-- Vanity claiming needs a vanity slot and Manage Server.
+- Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
+- A bot account cannot set tags or vanity URLs; vanity claims require the configured user token and server feature support.
+- Required intent: Server Members for reconciliation.
+- Required permissions: Manage Server for configuration and vanity operations, Manage Roles for reward-role changes.
 - User tokens die on password change or logging out all devices.

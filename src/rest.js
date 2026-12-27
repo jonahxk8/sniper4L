@@ -72,22 +72,4 @@ export class UserRest {
   me() { return this.request('GET', '/users/@me'); }
   getInvite(code) { return this.request('GET', `/invites/${encodeURIComponent(code)}?with_expiration=true`); }
   setVanity(guildId, code) { return this.request('PATCH', `/guilds/${guildId}/vanity-url`, { body: { code } }); }
-  setTag(guildId, tag) { return this.request('PATCH', `/guilds/${guildId}/tag`, { body: { tag } }); }
-  async setTagColor(guildId, color) {
-    try {
-      return await this.request('PATCH', `/guilds/${guildId}/tag/color`, { body: { color } });
-    } catch (e) {
-      if (e.status === 404 || e.status === 405) {
-        return this.request('PATCH', `/guilds/${guildId}/tag`, { body: { color } });
-      }
-      throw e;
-    }
-  }
-  setTagIcon(guildId, buffer, filename, type) {
-    const form = new FormData();
-    form.append('file', new Blob([buffer], { type }), filename);
-    return this.request('PUT', `/guilds/${guildId}/tag/icon`, { form });
-  }
-  deleteTagIcon(guildId) { return this.request('DELETE', `/guilds/${guildId}/tag/icon`); }
-  deleteTag(guildId) { return this.request('DELETE', `/guilds/${guildId}/tag`); }
 }

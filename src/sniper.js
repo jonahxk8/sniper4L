@@ -1,3 +1,5 @@
+import { makeEmbed, colors } from './ui.js';
+
 const running = new Map();
 
 export function isSniperRunning(guildId) { return running.has(guildId); }
@@ -41,6 +43,10 @@ async function tick(client, state) {
     }
   } catch (e) {
     state.lastError = e.message;
+    if (e.status === 401 || e.status === 403) {
+      await finish(client, state, 'Vanity sniper stopped because the stored user token was rejected or lacks the required access.');
+      return;
+    }
     if (e.status === 404) {
       const claimed = await claim(client, state);
       if (claimed) return;
@@ -52,12 +58,16 @@ async function tick(client, state) {
 async function claim(client, state) {
   try { await client.userRest.setVanity(state.guildId, state.code); }
   catch (e) { state.lastError = e.message; return false; }
-  await finish(client, state, `Sniped \`discord.gg/${state.code}\` after ${state.attempts} checks.`);
+  await finish(client, state, `Claimed \`discord.gg/${state.code}\` after ${state.attempts} checks.`);
   return true;
 }
 
 async function finish(client, state, message) {
   stopSniper(state.guildId);
   const channel = await client.channels.fetch(state.channelId).catch(() => null);
-  if (channel?.isTextBased()) channel.send(message).catch(() => {});
+  if (channel?.isTextBased()) {
+    channel.send({
+      embeds: [makeEmbed(client, { title: 'Vanity sniper result', description: message, accent: colors.success, footer: 'Vanity sniper' })],
+    }).catch(() => {});
+  }
 }

@@ -2,9 +2,16 @@
   "name": "discord-tag-bot",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
-  "scripts": { "start": "node src/index.js" },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test",
+    "lint": "find src test -type f \\( -name '*.js' -o -name '*.json' \\) -print0 | xargs -0 -n1 node --check"
+  },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.5"
   }

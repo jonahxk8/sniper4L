@@ -1,5 +1,9 @@
-import { SlashCommandBuilder } from 'discord.js';
+import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { startSniper, stopSniper, sniperInfo } from '../sniper.js';
+import { BotError } from '../errors.js';
+import { colors, makeEmbed } from '../ui.js';
+import { checkManageGuild } from '../permissions.js';
+import { config } from '../store.js';
 
 export const data = new SlashCommandBuilder()
   .setName('vanity')
@@ -12,26 +16,64 @@ export const data = new SlashCommandBuilder()
 
 export async function execute(interaction, client) {
   const sub = interaction.options.getSubcommand();
+  const permissionError = checkManageGuild(interaction);
+  if (permissionError) throw new BotError('MISSING_PERMISSION', permissionError);
   await interaction.deferReply({ ephemeral: true });
 
   if (sub === 'start') {
-    if (!interaction.guild) return interaction.editReply('Guild only.');
+    if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
     const code = interaction.options.getString('code', true).trim();
-    if (!/^[a-zA-Z0-9-_]{2,32}$/.test(code)) return interaction.editReply('Invalid vanity code.');
+    if (!/^[a-zA-Z0-9-_]{2,32}$/.test(code)) throw new BotError('BAD_INPUT', 'Use a vanity code of 2-32 letters, digits, hyphen, or underscore.');
     if (!interaction.guild.features.includes('VANITY_URL')) {
-      return interaction.editReply('This server has no vanity slot yet, so the claim will fail.');
+      throw new BotError('VANITY_UNAVAILABLE', 'This server does not have a vanity URL slot.');
     }
+    if (!interaction.guild.members.me.permissions.has(PermissionFlagsBits.ManageGuild)) {
+      throw new BotError('MISSING_PERMISSION', 'Missing permission: Manage Server.');
+    }
+    if (!config.token) throw new BotError('NO_TOKEN', 'No user token is configured. Run /token set first.');
     const interval = interaction.options.getInteger('interval') ?? 3;
     startSniper(client, { guildId: interaction.guildId, code, channelId: interaction.channelId, intervalMs: interval * 1000 });
-    return interaction.editReply(`Sniping \`${code}\` every ~${interval}s. I'll post here when it lands.`);
+    return interaction.editReply({
+      embeds: [makeEmbed(client, {
+        title: 'Vanity sniper started',
+        description: `Watching \`${code}\`.`,
+        accent: colors.success,
+        fields: [
+          { name: 'Poll interval', value: `~${interval}s`, inline: true },
+          { name: 'Result channel', value: `<#${interaction.channelId}>`, inline: true },
+        ],
+        footer: 'Vanity sniper',
+      })],
+    });
   }
 
   if (sub === 'stop') {
-    return interaction.editReply(stopSniper(interaction.guildId) ? 'Stopped.' : 'Nothing running.');
+    const stopped = stopSniper(interaction.guildId);
+    return interaction.editReply({
+      embeds: [makeEmbed(client, {
+        title: stopped ? 'Vanity sniper stopped' : 'Nothing running',
+        description: stopped ? 'The active watch was cancelled.' : 'No vanity sniper is active for this server.',
+        accent: stopped ? colors.warning : colors.info,
+      })],
+    });
   }
 
   const info = sniperInfo(interaction.guildId);
-  if (!info) return interaction.editReply('Nothing running.');
+  if (!info) {
+    return interaction.editReply({ embeds: [makeEmbed(client, { title: 'Vanity sniper idle', description: 'No vanity sniper is active.', accent: colors.info })] });
+  }
   const secs = Math.round((Date.now() - info.startedAt) / 1000);
-  return interaction.editReply(`Watching \`${info.code}\` — ${info.attempts} checks over ${secs}s. Last error: ${info.lastError ?? 'none'}`);
+  return interaction.editReply({
+    embeds: [makeEmbed(client, {
+      title: 'Vanity sniper status',
+      description: `Watching \`${info.code}\`.`,
+      accent: colors.info,
+      fields: [
+        { name: 'Checks', value: String(info.attempts), inline: true },
+        { name: 'Elapsed', value: `${secs}s`, inline: true },
+        { name: 'Last error', value: info.lastError ?? 'None', inline: false },
+      ],
+      footer: 'Vanity sniper',
+    })],
+  });
 }
