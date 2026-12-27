@@ -54,6 +54,10 @@ export class UserRest {
   }
 
   async #run(method, path, opts) {
+    if (!['GET', 'HEAD'].includes(method.toUpperCase())) {
+      throw new ApiError(405, { message: 'User REST client is read-only' }, method, path);
+    }
+
     const cooldown = this.#notBefore - Date.now();
     if (cooldown > 0) await sleep(cooldown);
 
@@ -100,5 +104,4 @@ export class UserRest {
 
   me() { return this.request('GET', '/users/@me'); }
   getInvite(code) { return this.request('GET', `/invites/${encodeURIComponent(code)}?with_expiration=true`); }
-  setVanity(guildId, code) { return this.request('PATCH', `/guilds/${guildId}/vanity-url`, { body: { code } }); }
 }

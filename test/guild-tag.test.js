@@ -131,7 +131,7 @@ test('tag member database tracks bot grant source', async () => {
     rewardGrantedByBot: true,
   });
 
-  test('vanity REST honors the full server retry delay and never retries a mutation', async () => {
+  test('vanity REST honors retry delays and rejects mutations', async () => {
     const headers = new Headers({ 'retry-after': '0.5', 'x-ratelimit-reset-after': '0.75' });
     assert.equal(getRetryAfterMs(headers, { retry_after: 0.25 }), 750);
     assert.equal(getRetryAfterMs(new Headers({ 'retry-after': '0' }), {}), 0);
@@ -140,6 +140,7 @@ test('tag member database tracks bot grant source', async () => {
     let calls = 0;
     globalThis.fetch = async () => {
       calls++;
+      if (calls > 1) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
       return new Response(JSON.stringify({ retry_after: 0.01, global: true }), {
         status: 429,
         headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
@@ -147,14 +148,15 @@ test('tag member database tracks bot grant source', async () => {
     };
     try {
       const rest = new UserRest(() => 'test-token');
-      await assert.rejects(rest.setVanity('100', 'sample'), (error) => {
+      assert.equal(typeof rest.setVanity, 'undefined');
+      await rest.getInvite('sample');
+      assert.equal(calls, 2);
+      await assert.rejects(rest.request('PATCH', '/guilds/100/vanity-url', { body: { code: 'sample' } }), (error) => {
         assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 429);
-        assert.equal(error.global, true);
-        assert.ok(error.retryAfterMs >= 10);
+        assert.equal(error.status, 405);
         return true;
       });
-      assert.equal(calls, 1);
+      assert.equal(calls, 2);
     } finally {
       globalThis.fetch = originalFetch;
     }

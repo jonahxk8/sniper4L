@@ -24,7 +24,7 @@ Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcil
 
 ## Vanity sniper
 
-`/vanity start` watches a code with a minimum 60-second interval. API `Retry-After` values are honored without a short cap; rate-limited watches stop rather than repeatedly retrying. Vanity updates are attempted once only, and a failed update ends the watch. `/vanity status` and `/vanity stop` manage it.
+`/vanity start` watches a code with a minimum 60-second interval. It is read-only and never changes a server vanity URL. API `Retry-After` values are honored; rate-limited watches stop rather than repeatedly retrying. `/vanity status` and `/vanity stop` manage it.
 
 ## Notes
 - Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
