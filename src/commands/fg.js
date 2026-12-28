@@ -36,11 +36,11 @@ export const data = new SlashCommandBuilder()
   .addSubcommand((s) => s.setName('view').setDescription('View your FG role'))
   .addSubcommand((s) => s.setName('create').setDescription('Create your FG role (tag wearers)')
     .addStringOption(strOpt('name', 'Role name', true, 90))
-    .addUserOption(userOpt('member', 'Admin: create for this member')))
-  .addSubcommand((s) => s.setName('add').setDescription('Admin: make an existing role someone\'s FG role')
+    .addUserOption(userOpt('member', 'Whitelisted: create for this member')))
+  .addSubcommand((s) => s.setName('add').setDescription('Whitelisted: make an existing role someone\'s FG role')
     .addRoleOption((o) => o.setName('role').setDescription('Existing role').setRequired(true))
     .addUserOption(userOpt('member', 'Who owns it', true)))
-  .addSubcommand((s) => s.setName('base').setDescription('Admin: set the FG base role (FG roles sit under it)')
+  .addSubcommand((s) => s.setName('base').setDescription('Whitelisted: set the FG base role (FG roles sit under it)')
     .addRoleOption((o) => o.setName('role').setDescription('Base role').setRequired(true)))
   .addSubcommand((s) => s.setName('color').setDescription('Recolor your FG role (two colors = gradient)')
     .addStringOption(strOpt('color', 'Hex, random, holographic, or dominant', true, 32))
@@ -56,8 +56,8 @@ export const data = new SlashCommandBuilder()
   .addSubcommand((s) => s.setName('remove').setDescription('Delete your FG role (asks first)'))
   .addSubcommand((s) => s.setName('drop').setDescription('Give back a shared FG role'))
   .addSubcommand((s) => s.setName('members').setDescription('List who holds your FG role'))
-  .addSubcommand((s) => s.setName('list').setDescription('Admin: list all FG roles and owners'))
-  .addSubcommand((s) => s.setName('cleanup').setDescription('Admin: remove FG roles whose owners left'))
+  .addSubcommand((s) => s.setName('list').setDescription('Whitelisted: list all FG roles and owners'))
+  .addSubcommand((s) => s.setName('cleanup').setDescription('Whitelisted: remove FG roles whose owners left'))
   .addSubcommand((s) => s.setName('share').setDescription('Offer your FG role to a member')
     .addUserOption(userOpt('member', 'Who to offer it to', true)))
   .addSubcommand((s) => s.setName('kick').setDescription('Remove a holder from your FG role')
@@ -79,23 +79,23 @@ export const data = new SlashCommandBuilder()
   .addSubcommand((s) => s.setName('main').setDescription('Switch your main FG role')
     .addStringOption(strOpt('name', 'Exact FG role name', true, 90)))
   .addSubcommandGroup((g) => g.setName('vc').setDescription('Weekly FG voice channels')
-    .addSubcommand((s) => s.setName('setup').setDescription('Admin: enable weekly FG voice channels')
+    .addSubcommand((s) => s.setName('setup').setDescription('Whitelisted: enable weekly FG voice channels')
       .addChannelOption((o) => o.setName('category').setDescription('Category')
         .addChannelTypes(ChannelType.GuildCategory)))
-    .addSubcommand((s) => s.setName('rotate').setDescription('Admin: rotate FG voice channels now'))
-    .addSubcommand((s) => s.setName('off').setDescription('Admin: stop FG voice channel rotation')))
+    .addSubcommand((s) => s.setName('rotate').setDescription('Whitelisted: rotate FG voice channels now'))
+    .addSubcommand((s) => s.setName('off').setDescription('Whitelisted: stop FG voice channel rotation')))
   .addSubcommandGroup((g) => g.setName('board').setDescription('Auto-refreshing FG leaderboard board')
-    .addSubcommand((s) => s.setName('setup').setDescription('Admin: post the leaderboard board')
+    .addSubcommand((s) => s.setName('setup').setDescription('Whitelisted: post the leaderboard board')
       .addChannelOption((o) => o.setName('channel').setDescription('Channel (default: here)')
         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
       .addStringOption((o) => o.setName('timeframe').setDescription('Default page')
         .addChoices(...FG_PAGES.map((d) => ({ name: `${d}d`, value: `${d}d` })),
           { name: 'daily', value: 'daily' }, { name: 'weekly', value: 'weekly' },
           { name: 'monthly', value: 'monthly' })))
-    .addSubcommand((s) => s.setName('off').setDescription('Admin: stop board auto-refresh'))
-    .addSubcommand((s) => s.setName('emotes').setDescription('Admin: custom rank emotes')))
+    .addSubcommand((s) => s.setName('off').setDescription('Whitelisted: stop board auto-refresh'))
+    .addSubcommand((s) => s.setName('emotes').setDescription('Whitelisted: custom rank emotes')))
   .addSubcommand((s) => s.setName('reset').setDescription('Reset your FG role to defaults'))
-  .addSubcommand((s) => s.setName('repair').setDescription('Admin: rebuild tracking aggregates from the event log')
+  .addSubcommand((s) => s.setName('repair').setDescription('Whitelisted: rebuild tracking aggregates from the event log')
     .addBooleanOption((o) => o.setName('confirm').setDescription('Confirm the rebuild').setRequired(true)));
 
 export function decisionButtons(prefix, disabled = false) {
@@ -175,7 +175,7 @@ export function meEmbed(client, guild, member, days) {
 
 function assertAdmin(guild, member) {
   if (!isFgAdmin(guild, member)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can do that.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can do that.');
   }
 }
 
@@ -679,7 +679,15 @@ export async function handleFgComponent(interaction, client) {
     if (interaction.user.id !== userId || expired(ts)) {
       return interaction.reply({ embeds: [messageEmbed("This choice isn't yours or it expired.")], ephemeral: true });
     }
-    if (choice === 'new') setFgMain(guild.id, userId, ownerId);
+    if (choice === 'new') {
+      const held = ownerId === userId
+        ? getPersonalRole(guild.id, userId)?.role_id
+        : listPersonalShares(guild.id, userId).some((row) => row.owner_id === ownerId);
+      if (!held) {
+        return interaction.reply({ embeds: [messageEmbed("You no longer hold that FG role.")], ephemeral: true });
+      }
+      setFgMain(guild.id, userId, ownerId);
+    }
     return interaction.update({
       embeds: [messageEmbed(choice === 'new' ? 'Your main FG role was switched.' : 'Your main FG role stays as it was.')],
       components: [], allowedMentions: { parse: [] },
@@ -713,6 +721,14 @@ export async function handleFgComponent(interaction, client) {
         embeds: [messageEmbed('Your main FG role was kept.')], components: [],
       });
     }
+    const stillHeld = ownerId === userId
+      ? getPersonalRole(guild.id, userId)?.role_id
+      : listPersonalShares(guild.id, userId).some((row) => row.owner_id === ownerId);
+    if (!stillHeld) {
+      return interaction.update({
+        embeds: [messageEmbed("You no longer hold that FG role.")], components: [],
+      });
+    }
     setFgMain(guild.id, userId, ownerId);
     logEvent(client, guild, 'roles', {
       title: 'FG main switched', action: 'fg-main', actor: interaction.member,
@@ -733,6 +749,13 @@ export async function handleFgComponent(interaction, client) {
     }
     const target = await guild.members.fetch(targetId).catch(() => null);
     if (!target) throw new BotError('NOT_FOUND', 'That member is no longer here.');
+    // Re-check on press: actor must still be able to auth for this role.
+    const check = prepareAuthAdd(guild, interaction.member, target);
+    if (check.ownerId !== ownerId
+      || (!['needs-move', 'already-authed'].includes(check.decision.reason)
+        && !check.decision.ok)) {
+      throw new BotError('MISSING_PERMISSION', 'You can no longer authorise sharers for that FG role.');
+    }
     applyAuthAdd(guild, interaction.member, target, ownerId, { move: true });
     return interaction.update({
       embeds: [messageEmbed(`${personLabel(target)} can now share that FG role.`)],
@@ -749,7 +772,7 @@ export async function handleFgModal(interaction, client) {
     return interaction.reply({ embeds: [messageEmbed("This form isn't yours.")], ephemeral: true });
   }
   if (!isFgAdmin(interaction.guild, interaction.member)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can set rank emotes.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can set rank emotes.');
   }
   const parsed = parseRankEmotes(interaction.fields.getTextInputValue('emotes'));
   if (parsed.error) throw new BotError('BAD_INPUT', parsed.error);

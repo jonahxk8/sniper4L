@@ -1,11 +1,17 @@
 import { PermissionFlagsBits } from 'discord.js';
+import { checkGate } from './capabilities.js';
 
-export function checkManageGuild(interaction) {
-  if (!interaction.guild) return 'This command is guild-only.';
-  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-    return 'Missing permission: Manage Server.';
-  }
-  return null;
+// User gates are whitelist-based (phase 4): server owner + OWNER_ID +
+// guard allowlist users + trusted roles. Discord Manage Server /
+// Administrator alone grants nothing. See src/capabilities.js.
+// The bot's own permission checks (canManageRole below, and the
+// guild.members.me checks in commands) are unchanged.
+export function checkWhitelisted(interaction) {
+  return checkGate(interaction, 'whitelisted');
+}
+
+export function checkOwner(interaction) {
+  return checkGate(interaction, 'owner');
 }
 
 export function canManageRole(guild, role) {

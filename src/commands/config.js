@@ -19,7 +19,8 @@ import { configContainer, disableContainer, editButton, toggleButton, viewButton
 import { MessageFlags } from 'discord.js';
 import { parsePanelCustomId } from '../panel.js';
 import { personalConfig } from '../personalRoles.js';
-import { checkManageGuild } from '../permissions.js';
+import { checkWhitelisted } from '../permissions.js';
+import { checkGate } from '../capabilities.js';
 import { disableVanityRewards, ensureRepRole, reconcileCachedVanityPresences } from '../repRewards.js';
 import { colors, makeEmbed } from '../ui.js';
 import {
@@ -30,7 +31,6 @@ import {
 } from '../vanityGuard.js';
 import { fgSettings, setFgSettings, validTimezone } from '../fgActivity.js';
 
-const OWNER_ID = process.env.OWNER_ID;
 export const CATEGORIES = Object.freeze([
   { value: 'tag', label: 'Server Tag', description: 'Tag detection, reward role, logs' },
   { value: 'rep', label: 'FG Roles', description: 'FG roles for tag wearers, leaderboard, board, VCs' },
@@ -213,7 +213,7 @@ function guardView(client, guild, userId) {
     : 'None';
   return configContainer({
     title: 'Antinuke', icon: '🛡️',
-    description: 'Only the server owner, the configured bot owner, allowlisted members, and trusted bots may change guarded settings. Other changes — including unverified ones — are reverted. The bot never reverts its own actions.',
+    description: 'Whitelist = server owner + configured bot owner + allowlisted members + trusted roles. Whitelisted members can use admin commands and change guarded settings; trusted bots may also change guarded settings. Discord Administrator / Manage Server alone grants nothing. Other changes — including unverified ones — are reverted. The bot never reverts its own actions.',
     modules: [
       { name: 'Guard', on: Boolean(guard?.enabled), subtext: `${guard?.channel_snapshot?.channels?.length ?? 0} channels, ${guard?.snapshot?.roles?.length ?? 0} roles in baseline` },
       ...GUARD_MODULES.map((m) => ({ name: m.label, on: guardModuleOn(guild.id, m.value) })),
@@ -405,7 +405,7 @@ function disableComponents(components) {
 
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   const view = homeView(client, interaction.guild, interaction.user.id);
   await interaction.reply({ ...view, flags: view.flags | MessageFlags.Ephemeral });
@@ -431,9 +431,11 @@ function modal(guildId, userId, category, action, title, fields) {
   return m;
 }
 
+// Guard settings stay owner-only (server owner or OWNER_ID), even
+// though the rest of /config is whitelisted. Re-checked per press.
 async function assertGuardAdmin(interaction) {
-  if (interaction.user.id !== OWNER_ID) {
-    throw new BotError('MISSING_PERMISSION', 'Only the configured bot owner can change Guard settings.');
+  if (checkGate(interaction, 'owner') !== null) {
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner or the configured bot owner can change Guard settings.');
   }
 }
 
@@ -450,7 +452,7 @@ export async function handleConfigComponent(interaction, client) {
     })] });
     return;
   }
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   const guild = interaction.guild;
   const userId = interaction.user.id;
@@ -676,7 +678,7 @@ export async function handleConfigComponent(interaction, client) {
 export async function handleConfigModal(interaction, client) {
   const parsed = parsePanelCustomId(interaction.customId, 'cfg-modal');
   if (!parsed || parsed.guildId !== interaction.guildId || parsed.userId !== interaction.user.id) return;
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   const guild = interaction.guild;
   const userId = interaction.user.id;
@@ -710,7 +712,7 @@ export async function handleConfigModal(interaction, client) {
     }
     upsertRepConfig(guild.id, { abuse_threshold: threshold, abuse_window_minutes: window });
   } else if (category === 'guard' && action === 'trusted-add') {
-    if (userId !== OWNER_ID) throw new BotError('MISSING_PERMISSION', 'Only the configured bot owner can change Guard settings.');
+    if (checkGate(interaction, 'owner') !== null) throw new BotError('MISSING_PERMISSION', 'Only the server owner or the configured bot owner can change Guard settings.');
     const member = await resolveMember(guild, value('bot'), { allowBots: true });
     if (!member.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(member)} is not a bot/app. Use the allowlist for people.`);
     const settings = guardSettings(guild.id);

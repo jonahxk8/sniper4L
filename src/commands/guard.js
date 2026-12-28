@@ -2,7 +2,7 @@ import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { bleedEmbed, labelForId, personLabel, resolveMember } from '../bleed.js';
 import { getGuardConfig, upsertGuardConfig } from '../database.js';
 import { BotError } from '../errors.js';
-import { checkManageGuild } from '../permissions.js';
+import { assertGate } from '../capabilities.js';
 import { logEvent } from '../logs.js';
 import {
   GUARD_MODULES, GUARD_SUBTOGGLES,
@@ -19,8 +19,6 @@ import {
   removeGuardTrustedBot,
   setGuardSettings,
 } from '../vanityGuard.js';
-
-const OWNER_ID = process.env.OWNER_ID;
 
 export const data = new SlashCommandBuilder()
   .setName('guard')
@@ -60,10 +58,15 @@ export const data = new SlashCommandBuilder()
         .setDescription('@mention, username, display name, or user ID of the bot/app').setRequired(true)))
     .addSubcommand((sub) => sub.setName('list').setDescription('Show trusted bots/apps')));
 
+// Phase 4 gates: /guard status is whitelisted (server owner, OWNER_ID,
+// allowlist, trusted roles); every other guard command stays owner-only
+// (server owner or OWNER_ID), preserving the stricter pre-phase-4 gate
+// that used to be OWNER_ID-only. Manage Server alone grants nothing.
 function assertGuardPermissions(interaction, requireSetup = false) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command can only be used in a server.');
-  const permissionError = checkManageGuild(interaction);
-  if (permissionError) throw new BotError('MISSING_PERMISSION', permissionError);
+  const group = interaction.options.getSubcommandGroup(false);
+  const sub = interaction.options.getSubcommand(false);
+  assertGate(interaction, !group && sub === 'status' ? 'whitelisted' : 'owner');
   const me = interaction.guild.members.me;
   for (const [permission, label] of [
     [PermissionFlagsBits.ViewAuditLog, 'View Audit Log'],
@@ -76,12 +79,6 @@ function assertGuardPermissions(interaction, requireSetup = false) {
     if (requireSetup && !me?.permissions.has(permission)) {
       throw new BotError('MISSING_PERMISSION', `The bot needs ${label} for Guard.`);
     }
-  }
-}
-
-function assertConfiguredOwner(interaction, what) {
-  if (interaction.user.id !== OWNER_ID) {
-    throw new BotError('MISSING_PERMISSION', `Only the configured bot owner can ${what}.`);
   }
 }
 
@@ -156,8 +153,6 @@ export async function execute(interaction, client) {
 
   if (group === 'whitelist' || group === 'trusted') {
     const isTrusted = group === 'trusted';
-    assertConfiguredOwner(interaction,
-      isTrusted ? 'manage trusted bots for Guard' : 'manage the Guard allowlist');
     const config = requireGuardSetup(guildId);
     await interaction.deferReply({ ephemeral: true });
 
@@ -214,7 +209,6 @@ export async function execute(interaction, client) {
   }
 
   if (sub === 'setup') {
-    assertConfiguredOwner(interaction, 'set up Guard');
     await interaction.deferReply({ ephemeral: true });
     const config = await initializeGuard(guild);
     const settings = guardSettings(guildId);
@@ -235,7 +229,6 @@ export async function execute(interaction, client) {
   }
 
   if (sub === 'disable') {
-    assertConfiguredOwner(interaction, 'disable Guard');
     if (!getGuardConfig(guildId)) throw new BotError('BAD_INPUT', 'Guard has not been set up in this server.');
     const wasPanic = isPanicActive(guildId);
     upsertGuardConfig(guildId, { enabled: false });
@@ -249,7 +242,6 @@ export async function execute(interaction, client) {
   }
 
   if (sub === 'dry-run') {
-    assertConfiguredOwner(interaction, 'change Guard dry-run');
     requireGuardSetup(guildId);
     const on = interaction.options.getString('state', true) === 'on';
     setGuardSettings(guildId, { dryRun: on });
@@ -264,7 +256,6 @@ export async function execute(interaction, client) {
   }
 
   if (sub === 'panic') {
-    assertConfiguredOwner(interaction, 'start Guard panic lockdown');
     requireGuardSetup(guildId);
     await interaction.deferReply({ ephemeral: true });
     const minutes = interaction.options.getInteger('minutes') ?? 60;
@@ -294,7 +285,6 @@ export async function execute(interaction, client) {
   }
 
   if (sub === 'panic-off') {
-    assertConfiguredOwner(interaction, 'end Guard panic lockdown');
     requireGuardSetup(guildId);
     const result = await endPanic(client, guild, { actorId: interaction.user.id });
     return reply(bleedEmbed(client, {

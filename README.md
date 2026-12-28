@@ -15,7 +15,7 @@
 
 ## Server Tags
 
-Run `/tag config` as a server administrator. The bot can detect members wearing this server's Guild Tag, grant a configured reward role, send adoption messages, and log adopt/drop events. The **announcement channel** (public adoption/thank-you messages) and the **log channel** (adopt/drop logs) are separate settings in `/config` > Server Tag, `/tag config`, and `/setup`; if no announcement channel is picked, announcements fall back to the log channel.
+Run `/tag config` as a whitelisted member (see Phase 4 below). The bot can detect members wearing this server's Guild Tag, grant a configured reward role, send adoption messages, and log adopt/drop events. The **announcement channel** (public adoption/thank-you messages) and the **log channel** (adopt/drop logs) are separate settings in `/config` > Server Tag, `/tag config`, and `/setup`; if no announcement channel is picked, announcements fall back to the log channel.
 
 The bot cannot create or change a server's tag and cannot force anyone to wear one. Tag changes in Server Settings must be re-adopted by members. Owners need 3 Server Boosts in the Server Tags perk. Extra badge packs require additional boosts: Pet 3, Plant 3, Creepy Crawlies 2, and Flex 5. Legacy badge types remain visible for members who have them.
 
@@ -33,7 +33,7 @@ The voice abuse guard watches audit-log actions by Top 10 and Vanity VC reward h
 
 ## Guard (audit-log protection)
 
-Run `/guard setup` separately in every server (configured `OWNER_ID` only), or use `/config` → Guard. Setup saves a baseline of: server settings (name, icon, vanity URL, description, banner/splash, AFK/system/rules/updates channels, verification level, content filter, notification default, locale), channels/categories (names, topics, positions, permission overwrites), roles (name, color, hoist, mentionable, permissions, position, icon/emoji, saved members), emojis, stickers, and webhooks.
+Run `/guard setup` separately in every server (server owner or configured `OWNER_ID` only), or use `/config` → Guard. Setup saves a baseline of: server settings (name, icon, vanity URL, description, banner/splash, AFK/system/rules/updates channels, verification level, content filter, notification default, locale), channels/categories (names, topics, positions, permission overwrites), roles (name, color, hoist, mentionable, permissions, position, icon/emoji, saved members), emojis, stickers, and webhooks.
 
 Only the **server owner**, the configured `OWNER_ID`, and allowlisted users (`/guard whitelist add user`, or `/config` → Guard) may change guarded settings; their accepted edits update the baseline. Everyone else's guarded changes are reverted. If the bot cannot verify who made a change after audit-log retries, it **reverts the change automatically** and DMs `OWNER_ID`. The bot never reverts its own actions (rep/personal role grants, icon cycler, guard restores) and never fights the server owner. Reverts are deduped/cooled down so they cannot loop.
 
@@ -52,23 +52,23 @@ Application commands are registered globally. Tag settings, Rep settings, Guard 
 
 ## Simple setup
 
-Run **`/setup`** first (pick a log channel, tap Done), then **`/config`** and pick a category — Server Tag, FG Roles, Voice Rewards, Guard, Icon Cycler, Logs. `/doctor` checks permissions, hierarchy, audit-log access, storage, and config, and tells you exactly what to fix. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
+Run **`/setup`** first (pick a log channel, tap Done), then **`/config`** and pick a category — Server Tag, FG Roles, Voice Rewards, Guard, Icon Cycler, Logs. `/doctor` checks permissions, hierarchy, audit-log access, storage, and config, and tells you exactly what to fix. Each panel shows the current state with buttons/selects/modals and a Back button; only the whitelisted member who opened it can use it, and permission is re-checked on every press. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
 
 ## FG roles (`,fg` / `/fg`)
 
-FG roles are Bleed booster-role style personal roles, ported from the guard repo. **Eligibility:** you must be repping the server tag **or** have earned a VC perm role (Top 10 VC / Vanity VC granted by the bot — manual assignment does not count; toggle in `/config` → FG Roles, default on). Members who are neither cannot create, accept a share, or be authorised to share. Admins can override with `/fg create @member` and `/fg add @role @member`. Losing both qualifications starts the same 3-hour grace as the Rep role; re-qualifying cancels it. There is no `,rr`/`/rr` anymore — existing personal rep roles and their holders migrated into FG roles automatically.
+FG roles are Bleed booster-role style personal roles, ported from the guard repo. **Eligibility:** you must be repping the server tag **or** have earned a VC perm role (Top 10 VC / Vanity VC granted by the bot — manual assignment does not count; toggle in `/config` → FG Roles, default on). Members who are neither cannot create, accept a share, or be authorised to share. Whitelisted members can override with `/fg create @member` and `/fg add @role @member`. Losing both qualifications starts the same 3-hour grace as the Rep role; re-qualifying cancels it. There is no `,rr`/`/rr` anymore — existing personal rep roles and their holders migrated into FG roles automatically.
 
 One **owned** FG role per member; you may hold several shared ones. Your **main** FG role is the crew your activity counts toward (first role auto-mains; accepting a share offers a switch; `/fg main <name>` / `,main <name>` switches later — points never move).
 
-- `,fg` / `/fg view` — view your FG role
+- `,fg view` / `/fg view` — view your FG role (bare `,fg` opens FG help)
 - `,fg create [name]` / `/fg create` — create it (color from your profile picture)
-- `/fg base @role` (admin) — FG roles sit just under the base role
+- `/fg base @role` (whitelisted) — FG roles sit just under the base role
 - `,fg color <hex> [hex]` — one color solid, two gradient; also `random`, `holographic`, `dominant`. Gradients/holographic need the Enhanced Role Styles perk (3 boosts); without it the role goes solid in the first color and the bot says so
 - `,fg rename <name>`, `,fg icon <emoji|image url|clear>`, `,fg hoist on|off`, `,fg mentionable on|off`
 - `,fg share <name>` — offer embed that pings them with **Approve/Decline** (5 minutes; eligibility re-checked at click)
 - `,fg kick <name>`, `,fg drop`, `,fg members`, `,fg remove` (Yes/No confirm), `,fg reset`
 - `,fg auth add|remove|list <name>` — authorised sharers, max 5, owner can't be removed; an FG owner can only share their own role
-- `/fg add @role @member`, `/fg list`, `/fg cleanup` (admin)
+- `/fg add @role @member`, `/fg list`, `/fg cleanup` (whitelisted)
 
 Prefix commands need the Message Content intent. Slash `/fg` commands do not.
 
@@ -76,8 +76,8 @@ Prefix commands need the Message Content intent. Slash `/fg` commands do not.
 
 - `/fg top [1d|7d|14d|30d]` / `,fg top` — Bleed-style crew leaderboard with page buttons (daily/weekly/monthly are aliases for 1d/7d/30d). Pages are rolling last-N calendar days in the configured timezone (default Pacific, `/config` → FG Roles). Score: 1 pt per message, 2 pts per VC minute. `/tag leaderboard` has the same 1d/7d/14d/30d pages for rep streaks.
 - `/fg me [@user]` — activity card with 1d/7d/14d/30d pages and all-time rank in crew.
-- `/fg board setup [#channel] [page]` / `off` / `emotes` (admin) — public board message refreshing every 30s, editing only when content changed, backing off on rate limits, reposting if deleted, clean-disabling if the channel is gone. Custom rank emotes via modal.
-- `/fg vc setup [#category]` / `rotate` / `off` (admin) — weekly voice channels for the top 7 crews by last-7-days score: everyone can see, only holders + admins can join.
+- `/fg board setup [#channel] [page]` / `off` / `emotes` (whitelisted) — public board message refreshing every 30s, editing only when content changed, backing off on rate limits, reposting if deleted, clean-disabling if the channel is gone. Custom rank emotes via modal.
+- `/fg vc setup [#category]` / `rotate` / `off` (whitelisted) — weekly voice channels for the top 7 crews by last-7-days score: everyone can see, only holders + admins can join.
 
 **Counting policy:** everything human counts — spam messages, AFK channel time, muted/deafened/solo voice. Only bots and duplicate gateway events are excluded. Message **counts only** are stored, never content. Deleted messages decrement if they were counted (within 30 days); edits never recount.
 
@@ -88,7 +88,7 @@ One tracking layer for text, voice, and repping:
 - **Append-only event log** (`fg_activity`, `tag_events`) with idempotency keys (message ID, voice-session segment, tag transition) + **materialized daily aggregates** (`fg_daily`, guild-timezone day keys) written in the same transaction. Leaderboards read aggregates + provisional open-voice time, so 1d/7d/14d/30d pages stay fast.
 - **Voice** reuses the existing session tracker: durable sessions with 60s heartbeat, restart reconciliation against actual voice states (closed at last heartbeat — no phantom time, no double-count), channel moves split intervals, stream/video seconds tracked separately. Top 10 VC reads the same sessions (AFK included).
 - **Repping:** confirmed transitions only — unknown/null tag data never breaks a streak. Adoption/drop events are logged append-only and backfilled from existing state without resetting anyone; streaks can be recomputed from the log. The 15-minute reconciliation sweep self-heals missed events.
-- **Health/repair:** `/doctor` checks stale open sessions, aggregate drift, and tag-log drift. `/fg repair confirm:true` (admin) rebuilds daily aggregates from the event log. Raw events compact after 400 days; daily aggregates are permanent (dedupe keys live on raw rows, bounding dedupe memory).
+- **Health/repair:** `/doctor` checks stale open sessions, aggregate drift, and tag-log drift. `/fg repair confirm:true` (whitelisted) rebuilds daily aggregates from the event log. Raw events compact after 400 days; daily aggregates are permanent (dedupe keys live on raw rows, bounding dedupe memory).
 
 Limits, honestly: voice time is accurate to the heartbeat (~1 minute) across restarts; a session crossing midnight is split at timezone midnights when credited; message counting needs the Message Content intent; activity only counts from when tracking started.
 
@@ -112,7 +112,7 @@ All embeds follow the guard/FG repo style: no color/accent bar, no author, no fo
 
 ## Server icon cycler
 
-Admins (Manage Server) save images/GIFs and the bot cycles them as the server icon:
+Whitelisted members save images/GIFs and the bot cycles them as the server icon:
 
 - `/icon add` with an attachment or https URL (PNG/JPG/GIF/WebP, 8MB max, 50 icons max)
 - `/icon list`, `/icon remove <id>`, `/icon clear`
@@ -124,21 +124,21 @@ Files are stored byte-for-byte under `DATA_DIR/icons/` — never re-encoded — 
 
 ## Phase 2: setup, doctor, backups, help
 - `/setup` — one wizard: log channel, toggles for Tag / FG / Voice / Guard / Icon, Done. Guard baseline is only saved after an explicit confirm. Safe to re-run.
-- `/doctor` — admin health check (also a button in `/config`): missing permissions by name, role hierarchy, audit-log access actually tested, DB/`DATA_DIR` persistence, config completeness, icon files, guard baseline. Message Content intent cannot be detected directly — if `,fg` replies, it is on.
+- `/doctor` — whitelisted health check (also a button in `/config`): missing permissions by name, role hierarchy, audit-log access actually tested, DB/`DATA_DIR` persistence, config completeness, icon files, guard baseline. Message Content intent cannot be detected directly — if `,fg` replies, it is on.
 - `/backup create|list|restore|export|import` — owner-only. Daily scheduled backups under `DATA_DIR/backups` (keeps 10) with DB + icons + config; restore takes a pre-restore snapshot first and asks to confirm. Export is a JSON file with no secrets; import validates it, confirms, and only keeps role/channel IDs that exist in the target server, so setups clone cleanly.
-- `/help` and `,help` — bleed-style category menu. Admin categories only show to admins.
+- `/help` and `,help` — guard-style paged help (see Phase 4). You only ever see commands you can actually use.
 - User arguments everywhere accept @mention, user ID, username, display name, or server nickname (case-insensitive); ambiguous names get a pick-list instead of a guess. People are shown as **Display Name** (@username), never a raw ID alone.
 
 ## Guard: trusted bots, dry run, panic, bleed alerts
 Guard DMs and log messages use the guard-repo embed style (plain title, no color/footer/timestamp) naming the server, actor, target, and exactly what the bot did, plus how to allowlist if it was legit. Bursts are deduped/aggregated into one embed instead of a DM per channel.
-- **Trusted bots** (`/guard trusted add <bot>`, or `/config` → Guard): ticket bots and similar apps whose channel/role changes are accepted and update the baseline instead of being reverted.
-- **Dry run** (`/guard dry-run`): logs/DMs what *would* have been reverted, changes nothing, baseline untouched.
-- **Panic** (`/guard panic`, `/guard panic-off`): snapshots current state, restores the baseline now, and for 60 minutes only the server owner + configured `OWNER_ID` may change guarded settings (allowlist and trusted bots are suspended). Reversible with panic-off.
+- **Trusted bots** (`/guard trusted add <bot>`, or `/config` → Guard; server owner / `OWNER_ID` only): ticket bots and similar apps whose channel/role changes are accepted and update the baseline instead of being reverted.
+- **Dry run** (`/guard dry-run`, server owner / `OWNER_ID` only): logs/DMs what *would* have been reverted, changes nothing, baseline untouched.
+- **Panic** (`/guard panic`, `/guard panic-off`; server owner / `OWNER_ID` only): snapshots current state, restores the baseline now, and for 60 minutes only the server owner + configured `OWNER_ID` may change guarded settings (allowlist and trusted bots are suspended). Reversible with panic-off.
 - Unverified actors: audit entries are matched by target + action + tight time window with retries; if still unverified, the change is reverted and the alert says what was reverted.
 
 ## Logs — everything is logged
 Every subsystem logs through one central logger: guard detections/reverts/dry-run, allowlist/trusted-bot changes, config changes (who changed what), setup/doctor/backup/restore/import/export, tag adopt/drop/sync, FG role create/edit/share/accept/kick/drop/remove/expire/cleanup, board/VC rotation, tracking repair, milestone/tier grants, voice Top 10/Vanity grants/removals/abuse suspensions, icon add/remove/cycle/pause/errors, admin command usage (toggleable), errors with error IDs, startup/shutdown/reconnect, and permission failures.
-- **Audit trail:** every event is stored in the `bot_logs` DB table (guild, category, action, actor, target, details, timestamp) even if no log channel is set or a channel send fails. View it with `/logs view [category] [page]` (admin/owner, paginated, category filter).
+- **Audit trail:** every event is stored in the `bot_logs` DB table (guild, category, action, actor, target, details, timestamp) even if no log channel is set or a channel send fails. View it with `/logs view [category] [page]` (whitelisted, paginated, category filter).
 - **Log channel:** `/config` → Logs (Antinuke-style panel): pick the channel, toggle categories — guard, roles, icon, milestones, backup, doctor, tag, config, setup, voice, errors, system, commands — all on by default. Toggles control channel posting; the DB audit trail keeps everything. Bursts dedupe/aggregate; transient send failures retry.
 - Actors/targets show as **Display Name** (@username); server name is bold; the action taken is stated plainly. Secrets, tokens, message content, and DMs are never logged (secret-looking values are redacted). DB logs prune after a configurable retention (default 90 days) in the cleanup sweep. `/doctor` and `/config` surface it when no log channel is set.
 
@@ -151,3 +151,16 @@ FG role anti-abuse: staff-impersonating names blocked (plus a configurable block
 
 ## CI
 `.github/workflows/ci.yml` runs `npm ci`, lint, and tests on push/PR (takes effect once pushed). Direct dependencies are pinned exactly; `dotenv` is on v18.
+
+## Phase 4: guard-style help and whitelist gating
+
+**Whitelist definition:** the server owner, the configured `OWNER_ID`, users on the guard allowlist (`/guard whitelist add <user>` — @mention, username, display name, nickname, or user ID all work), and members holding a guard trusted role (`/config` → Guard → Exemptions → Trusted Roles). That is the whole list. **Discord Administrator / Manage Server alone grants nothing** — a non-whitelisted admin sees and can use exactly what a plain member can. The server owner and `OWNER_ID` always have full access, so nobody can lock the owner out.
+
+**Help (`/help`, `,help`)** works exactly like the guard repo: paged colorless embeds, one field per command, plain text, no emojis, **Prev / Next / Back** buttons. The main page lists the categories you can use with per-user command counts; category pages hold 7 commands (`Help - FG (1/3)`); a single command page has **Syntax / What it does / Example**. Help only ever shows commands you can actually use right now, computed live (owner, whitelist, FG owner/holder/authed sharer, tag wearer, VC-perm earner). `/help` shows slash syntax, `,help` shows prefix syntax — commands with no prefix form (everything except `,fg`, `,help`, `,main`) appear only in slash help. `/help <category>`, `/help <category> <command>` (e.g. `/help fg create`), and the `,help` equivalents work; asking for a command you can't use (or an unknown one) gets a short "You can't use that command." and never reveals syntax. Bare `,fg` (and bare `,fg auth` / `,fg vc` / `,fg board`) opens help instead of a usage wall. A member with no FG role sees the FG category with a note on how to get one (wear the tag, earn VC perms, or ask the owner/a whitelisted member). Buttons only work for whoever opened the menu, capability is re-checked on every press, and they disable after 5 minutes. The invoking `,help` message is deleted, like guard.
+
+**Execution gating matches help** (one shared capability computation in `src/capabilities.js`):
+
+- **Whitelisted:** `/config`, `/setup`, `/doctor`, `/logs`, `/icon …`, `/rep …`, `/tag config|sync`, `/guard status`, FG admin (`/fg base|add|list|cleanup|vc|board|repair`, creating an FG role for someone else), and every config/setup/tag/logs panel button, select, and modal (re-checked per press/submit).
+- **Server owner or `OWNER_ID` only** (stricter, preserved from before): `/guard setup|disable|dry-run|panic|panic-off`, `/guard whitelist …`, `/guard trusted …`, guard settings in `/config`, and the `/setup` guard-baseline confirm. These used to be `OWNER_ID`-only; the server owner is now included so a server owner is never locked out of their own guard. Whitelist management is owner-only — whitelisted members cannot whitelist others.
+- **`OWNER_ID` only** (unchanged): `/backup …`, because backups contain the whole bot database for every guild.
+- **Members keep what they qualified for:** FG create/claim for tag wearers and VC-perm earners, FG owner/holder/authed-sharer commands as before, `/fg top|me`, `/tag status|leaderboard`, and `/help` for everyone. Only admin surfaces tightened: Manage Server / Administrator no longer opens them.

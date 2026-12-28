@@ -18,7 +18,9 @@ const { CATEGORIES } = await import('../src/commands/config.js');
 test('prefix parser handles ,fg commands and ignores others (no rr)', () => {
   assert.deepEqual(parsePrefixCommand(',fg rename Cool Role'),
     { command: 'fg', sub: 'rename', rest: 'Cool Role', args: ['Cool', 'Role'] });
-  assert.equal(parsePrefixCommand(',fg').sub, 'view');
+  assert.equal(parsePrefixCommand(',fg').sub, null); // bare ,fg points at help
+  assert.equal(parsePrefixCommand(',fg view').sub, 'view');
+  assert.equal(parsePrefixCommand(',help fg create').topic, 'fg create');
   assert.equal(parsePrefixCommand(',main Cool Role').sub, 'main');
   assert.equal(parsePrefixCommand(',rr create'), null);
   assert.equal(parsePrefixCommand(',reprole share'), null);

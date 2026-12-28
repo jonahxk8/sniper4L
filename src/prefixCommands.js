@@ -1,4 +1,3 @@
-import { PermissionFlagsBits } from 'discord.js';
 import { getPersonalRole } from './database.js';
 import { BotError } from './errors.js';
 import {
@@ -17,6 +16,9 @@ import {
   authAddFlow, decisionButtons, fgViewOptions, iconPatch, mainFlow, meEmbed,
   shareOfferPayload,
 } from './commands/fg.js';
+import { computeCapabilities } from './capabilities.js';
+import { resolveHelpTopic } from './helpData.js';
+import { helpPayload as buildHelpPayload, sendPrefixHelp } from './commands/help.js';
 
 export const PREFIX = ',';
 
@@ -30,37 +32,36 @@ export function parsePrefixCommand(content) {
   if (!match) return null;
   const command = match[1].toLowerCase();
   if (command === 'help') {
-    const category = (match[2] ?? '').toLowerCase() || null;
-    return { command: 'help', sub: category, rest: (match[3] ?? '').trim(), args: category ? [category] : [] };
+    // ,help [category] [command...] — topic is everything after ,help.
+    const topic = [match[2], match[3]].filter(Boolean).join(' ').trim().toLowerCase() || null;
+    const words = topic ? topic.split(/\s+/) : [];
+    return {
+      command: 'help', sub: words[0] ?? null, topic,
+      rest: words.slice(1).join(' '), args: words,
+    };
   }
   if (command === 'main') {
     const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
     return { command: 'fg', sub: 'main', rest, args: rest ? rest.split(/\s+/) : [] };
   }
   if (command !== 'fg') return null;
-  const sub = (match[2] ?? 'view').toLowerCase();
+  // Bare ,fg has no subcommand: it points at help (guard-style), it is
+  // not /fg view. ,fg view still views your role.
+  const sub = match[2] ? match[2].toLowerCase() : null;
   const rest = (match[3] ?? '').trim();
   return { command: 'fg', sub, rest, args: rest ? rest.split(/\s+/) : [] };
 }
 
-export async function helpPayload(client, guild, member, category = null) {
-  const aliases = { fg: 'fg', rep: 'fg', roles: 'fg' };
-  const wanted = category ? (aliases[category] ?? category) : null;
-  const mod = await import('./commands/help.js').catch(() => null);
-  if (mod?.helpView) {
-    const view = await mod.helpView(wanted, {
-      client, guild, userId: member.id,
-      isAdmin: member.id === guild.ownerId
-        || Boolean(member.permissions?.has?.(PermissionFlagsBits.ManageGuild)),
-    });
-    if (view?.embeds?.length || view?.components?.length) return view;
+// Prefix-form help payload for a topic, filtered to what this member
+// can actually use (src/capabilities.js). Slash-only commands never
+// appear here.
+export async function helpPayload(client, guild, member, topic = null) {
+  const caps = computeCapabilities(guild, member);
+  const result = resolveHelpTopic(topic, caps, 'prefix');
+  if (result.kind === 'error') {
+    return { embeds: [messageEmbed(result.message)], allowedMentions: { parse: [] } };
   }
-  return {
-    embeds: [bleedEmbed(client, {
-      title: 'FG commands',
-      summary: ',fg create [name] · ,fg color <hex> [hex] · ,fg share <name> · ,fg top · ,fg me · ,help',
-    })],
-  };
+  return buildHelpPayload(result.page, guild.id, member.id, 'prefix');
 }
 
 function resolveRoleArg(guild, text) {
@@ -93,10 +94,17 @@ export async function handlePrefixMessage(message, client) {
   });
   try {
     if (parsed.command === 'help') {
-      await send(await helpPayload(client, guild, member, parsed.sub));
+      await sendPrefixHelp(message, parsed.topic);
+      // Guard-style: the invoking ,help message is deleted.
+      await message.delete?.().catch(() => {});
       return true;
     }
     const { sub, rest, args } = parsed;
+    if (sub === null) {
+      // Bare ,fg points at FG help, no usage wall.
+      await sendPrefixHelp(message, 'fg');
+      return true;
+    }
     switch (sub) {
       case 'view':
       case 'info': {
@@ -200,7 +208,7 @@ export async function handlePrefixMessage(message, client) {
       }
       case 'list': {
         if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can list FG roles.');
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can list FG roles.');
         }
         const entries = fgRoleList(guild);
         const lines = entries.slice(0, 25).map((e) => `${e.roleText} — Owner: ${e.ownerLabel}`);
@@ -236,7 +244,11 @@ export async function handlePrefixMessage(message, client) {
         return true;
       }
       case 'auth': {
-        const action = (args[0] ?? 'list').toLowerCase();
+        if (!args[0]) {
+          await sendPrefixHelp(message, 'fg auth');
+          return true;
+        }
+        const action = args[0].toLowerCase();
         const argText = args.slice(1).join(' ');
         if (action === 'list') {
           const role = argText ? resolveRoleArg(guild, argText) : null;
@@ -295,10 +307,14 @@ export async function handlePrefixMessage(message, client) {
         return true;
       }
       case 'vc': {
-        if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can manage FG voice channels.');
+        if (!args[0]) {
+          await sendPrefixHelp(message, 'fg vc');
+          return true;
         }
-        const action = (args[0] ?? '').toLowerCase();
+        if (!isFgAdmin(guild, member)) {
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can manage FG voice channels.');
+        }
+        const action = args[0].toLowerCase();
         if (action === 'setup') {
           const category = args[1]
             ? guild.channels.cache.get(args[1].replace(/[<#>]/g, '')) : null;
@@ -320,10 +336,14 @@ export async function handlePrefixMessage(message, client) {
         throw new BotError('BAD_INPUT', 'Usage: ,fg vc setup [#category] | rotate | off');
       }
       case 'board': {
-        if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can manage the FG board.');
+        if (!args[0]) {
+          await sendPrefixHelp(message, 'fg board');
+          return true;
         }
-        const action = (args[0] ?? '').toLowerCase();
+        if (!isFgAdmin(guild, member)) {
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can manage the FG board.');
+        }
+        const action = args[0].toLowerCase();
         if (action === 'emotes') {
           await sendText('Use /fg board emotes — a prefix message cannot open the pop-up form.');
           return true;
@@ -362,7 +382,7 @@ export async function handlePrefixMessage(message, client) {
         return true;
       }
       default:
-        await send(await helpPayload(client, guild, member, 'fg'));
+        await sendPrefixHelp(message, 'fg');
         return true;
     }
   } catch (error) {

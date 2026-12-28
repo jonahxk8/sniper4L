@@ -9,7 +9,6 @@ import {
   SlashCommandBuilder,
   TextInputBuilder,
   TextInputStyle,
-  PermissionFlagsBits,
 } from 'discord.js';
 import {
   getTagConfig, getTagMember, listMilestoneGrants, tagAnnouncementChannelId, upsertTagConfig,
@@ -17,7 +16,7 @@ import {
 import { bleedEmbed, personLabel, resolveMember } from '../bleed.js';
 import { milestoneDue, streakDays, tierForMember, totalDays, windowTop } from '../streaks.js';
 import { badgeName, parseBadgeHash, readPrimaryGuild, primaryGuildState } from '../guildTag.js';
-import { checkManageGuild, canManageRole } from '../permissions.js';
+import { checkWhitelisted, canManageRole } from '../permissions.js';
 import { BotError } from '../errors.js';
 import { colors, makeEmbed, normalizeHex, parseEmbedColor } from '../ui.js';
 import { reconcileGuild } from '../tagReconcile.js';
@@ -218,7 +217,7 @@ async function showLeaderboard(interaction, client, days = 7) {
 export async function execute(interaction, client) {
   if (!interaction.guildId) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   const sub = interaction.options.getSubcommand();
-  const permissionError = checkManageGuild(interaction);
+  const permissionError = checkWhitelisted(interaction);
   if (permissionError && !['status', 'leaderboard'].includes(sub)) {
     throw new BotError('MISSING_PERMISSION', permissionError);
   }
@@ -281,8 +280,9 @@ export async function handleTagComponent(interaction, client) {
     await interaction.reply({ embeds: [makeEmbed(client, { title: 'Panel not owned', description: 'Only the user who opened this panel can use it.' })], ephemeral: true });
     return;
   }
-  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: 'Missing permission: Manage Server.', accent: colors.error })], ephemeral: true });
+  const gateError = checkWhitelisted(interaction);
+  if (gateError) {
+    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: gateError, accent: colors.error })], ephemeral: true });
     return;
   }
   const config = getTagConfig(guildId) ?? upsertTagConfig(guildId, {});
@@ -378,8 +378,9 @@ export async function handleTagModal(interaction, client) {
   const parts = interaction.customId.split(':');
   const [, guildId, ownerId, action] = parts;
   if (guildId !== interaction.guildId || ownerId !== interaction.user.id) return;
-  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: 'Missing permission: Manage Server.', accent: colors.error })], ephemeral: true });
+  const gateError = checkWhitelisted(interaction);
+  if (gateError) {
+    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: gateError, accent: colors.error })], ephemeral: true });
     return;
   }
   if (action === 'embed-color') {

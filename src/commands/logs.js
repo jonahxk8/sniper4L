@@ -1,12 +1,12 @@
 import {
-  ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits, SlashCommandBuilder,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder,
 } from 'discord.js';
 import { bleedEmbed, personLabel } from '../bleed.js';
 import { configContainer, editButton } from '../configStyle.js';
+import { assertGate } from '../capabilities.js';
 import { BotError } from '../errors.js';
 import { LOG_CATEGORIES, logSettings, queryBotLogs } from '../logs.js';
 
-const OWNER_ID = process.env.OWNER_ID;
 export const data = new SlashCommandBuilder()
   .setName('logs')
   .setDescription('View the bot audit log for this server')
@@ -16,12 +16,10 @@ export const data = new SlashCommandBuilder()
         ...LOG_CATEGORIES.map((c) => ({ name: c, value: c }))))
     .addIntegerOption((o) => o.setName('page').setDescription('Page (1 = newest)').setMinValue(1)));
 
+// Whitelisted only; re-checked on every panel press.
 function assertAdmin(interaction) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
-  const ok = interaction.user.id === OWNER_ID
-    || interaction.user.id === interaction.guild.ownerId
-    || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild);
-  if (!ok) throw new BotError('MISSING_PERMISSION', 'Missing permission: Manage Server.');
+  assertGate(interaction, 'whitelisted');
 }
 
 export function logsView(client, guild, userId, { category = 'all', page = 0 } = {}) {

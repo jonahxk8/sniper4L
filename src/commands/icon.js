@@ -6,7 +6,7 @@ import {
   startIconCycler, stopIconCycler, storeIconImage, validateInterval,
 } from '../iconCycler.js';
 import { upsertIconConfig } from '../database.js';
-import { checkManageGuild } from '../permissions.js';
+import { checkWhitelisted } from '../permissions.js';
 import { colors, makeEmbed } from '../ui.js';
 import { personLabel } from '../bleed.js';
 import { logEvent } from '../logs.js';
@@ -50,7 +50,7 @@ export function iconStatusEmbed(client, guild) {
 
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   const sub = interaction.options.getSubcommand();
   const guild = interaction.guild;

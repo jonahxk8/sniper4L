@@ -3,7 +3,7 @@ import {
   addPersonalAuth, addPersonalShare, clearFgMainsForOwner, clearPersonalAuth,
   clearPersonalShares, deletePersonalRole, getCooldown, getFgMain,
   getGuildSetting, getPersonalRole, getPersonalRoleByRoleId, getPersonalRoleConfig,
-  getRepRoleGrant, getTagMember, listAllPersonalRoles, listExpiredPersonalRoles,
+  getTagMember, listAllPersonalRoles, listExpiredPersonalRoles,
   listPersonalAuth, listPersonalAuthForUser,
   listPersonalRoles, listPersonalShares, listPersonalSharesForUser,
   removePersonalAuth, removePersonalShare, setCooldown, setFgMain,
@@ -18,6 +18,11 @@ import { markBotAction } from './botActions.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
 import { streakSettings, tierForMember } from './streaks.js';
+import {
+  computeCapabilities, hasEarnedVcPerm, qualifiesSync, vcPermQualifiesEnabled,
+} from './capabilities.js';
+
+export { hasEarnedVcPerm, qualifiesSync, vcPermQualifiesEnabled };
 
 export const MAX_GUILD_ROLES = 250;
 export const PERSONAL_GRACE_MS = 3 * 60 * 60 * 1000; // matches Rep grace
@@ -37,22 +42,8 @@ export function isEligibleState(state, storedState) {
 
 // FG gate (per Jiah): repping the tag OR an earned VC perm role
 // (Top 10 VC / Vanity VC granted by the bot — manual assignment does
-// not count). VC-perm path is a config toggle, default on.
-export function vcPermQualifiesEnabled(guildId) {
-  return getGuildSetting(guildId, 'fg', null)?.vcPermQualifies !== false;
-}
-
-export function hasEarnedVcPerm(guildId, userId, member = null, now = Date.now()) {
-  if (!vcPermQualifiesEnabled(guildId)) return false;
-  for (const kind of ['top10', 'vanity_vc']) {
-    const grant = getRepRoleGrant(guildId, userId, kind);
-    if (!grant?.granted_by_bot) continue;
-    if (grant.remove_after && grant.remove_after <= now) continue;
-    if (member && grant.role_id && !member.roles?.cache?.has(grant.role_id)) continue;
-    return true;
-  }
-  return false;
-}
+// not count). The eligibility helpers live in src/capabilities.js so
+// help and execution share them; they are re-exported above.
 
 export const FG_QUALIFY_MESSAGE =
   'FG roles are for members repping the server tag or who earned a VC perm role (Top 10 VC / Vanity VC). Wear the tag or earn VC perms first, then try again.';
@@ -66,15 +57,9 @@ export async function memberEligibility(guild, member) {
   return { eligible: repping || vcPerm, repping, vcPerm, state, member: fresh };
 }
 
-// Sync check from stored state (sweeps): wearing in DB or earned VC perm.
-export function qualifiesSync(guildId, userId, member = null) {
-  return getTagMember(guildId, userId)?.wearing_state === 'wearing'
-    || hasEarnedVcPerm(guildId, userId, member);
-}
-
 export async function assertEligible(guild, member) {
   const config = personalConfig(guild.id);
-  if (!config.enabled) throw new BotError('DISABLED', 'FG roles are turned off in this server. An admin can enable them in /config.');
+  if (!config.enabled) throw new BotError('DISABLED', 'FG roles are turned off in this server. A whitelisted member can enable them in /config.');
   const { eligible, state, member: fresh } = await memberEligibility(guild, member);
   if (!eligible) {
     throw new BotError('NOT_ELIGIBLE', state === 'unknown'
@@ -282,9 +267,9 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
   assertBotCanManage(guild);
   const config = personalConfig(guild.id);
   let settings = getPersonalRole(guild.id, member.id);
-  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted FG roles in this server.');
-  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable FG roles in this server.');
-  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled FG role icons in this server.');
+  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Whitelisted members have disabled hoisted FG roles in this server.');
+  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Whitelisted members have disabled mentionable FG roles in this server.');
+  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Whitelisted members have disabled FG role icons in this server.');
   assertTierPerks(guild.id, member.id, patch, settings);
   if (!settings) {
     settings = upsertPersonalRole(guild.id, member.id, {
@@ -358,9 +343,9 @@ const EDIT_ACTIONS = [
 export async function editPersonalRole(guild, member, patch, { skipCooldown = false } = {}) {
   const fresh = await assertEligible(guild, member);
   const config = personalConfig(guild.id);
-  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted FG roles in this server.');
-  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable FG roles in this server.');
-  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled FG role icons in this server.');
+  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Whitelisted members have disabled hoisted FG roles in this server.');
+  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Whitelisted members have disabled mentionable FG roles in this server.');
+  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Whitelisted members have disabled FG role icons in this server.');
   assertTierPerks(guild.id, member.id, patch, getPersonalRole(guild.id, member.id));
   if (patch.name !== undefined) {
     patch.name = validateRoleName(patch.name, personalAbuseSettings(guild.id).blocklist);
@@ -511,7 +496,7 @@ function shareLimitError(guildId, ownerId, limit) {
   const hint = tier.nextTier && !tier.grandfathered && tier.tiersEnabled
     && limit < tier.nextTier.perks.shareSlots && limit >= tier.tierShareSlots
     ? ` Reach ${tier.nextTier.name} tier (${tier.nextTier.days}d streak) for ${tier.nextTier.perks.shareSlots} slots — current streak is ${tier.days}d (${tier.name}).`
-    : ' An admin can raise the max shares in /config.';
+    : ' A whitelisted member can raise the max shares in /config.';
   return new BotError('SHARE_LIMIT', `This role is at its share limit (${limit}).${hint}`);
 }
 
@@ -642,16 +627,17 @@ export async function handleOwnerLeft(guild, userId) {
 
 // --- FG role setup (ported from jonahxk8/guard) ---
 // Command surface is /fg + ,fg only. Eligibility to own = wearing the
-// server tag; server owner / admins (Manage Server) get overrides.
+// server tag or earned VC perms; whitelisted members get overrides.
 // One OWNED FG role per member; several held (shared) roles are fine.
 export const MAX_AUTH_SHARERS = 5;
 export const FG_SHARE_TIMEOUT_MS = 5 * 60 * 1000;
 
+// FG admin = whitelisted (server owner, OWNER_ID, guard allowlist,
+// trusted roles). Discord Administrator / Manage Server alone grants
+// nothing. Name kept for existing callers; see src/capabilities.js.
 export function isFgAdmin(guild, member) {
-  if (!member) return false;
-  if (member.id === guild.ownerId) return true;
-  return Boolean(member.permissions?.has(PermissionFlagsBits.ManageGuild)
-    || member.permissions?.has(PermissionFlagsBits.Administrator));
+  if (!guild || !member) return false;
+  return computeCapabilities(guild, member).whitelisted;
 }
 
 export function parseFgColor(input) {
@@ -735,7 +721,7 @@ export function fgBaseRoleId(guildId) {
 
 export async function setFgBaseRole(guild, actor, role) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can set the FG base role.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can set the FG base role.');
   }
   if (!role || role.id === guild.id || role.managed) {
     throw new BotError('BAD_INPUT', "That role can't be the FG base role.");
@@ -769,7 +755,7 @@ export function fgSlotDecision({ existing, targetIsSelf }) {
 export async function createFgRoleFor(guild, actor, target, name) {
   const forSelf = actor.id === target.id;
   if (!forSelf && !isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can create an FG role for someone else.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can create an FG role for someone else.');
   }
   if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot own an FG role.`);
   const existing = getPersonalRole(guild.id, target.id);
@@ -778,7 +764,7 @@ export async function createFgRoleFor(guild, actor, target, name) {
   // Tag-wearer eligibility; admins may override for a named member.
   if (!(isFgAdmin(guild, actor) && !forSelf)) await assertEligible(guild, target);
   else if (!personalConfig(guild.id).enabled) {
-    throw new BotError('DISABLED', 'FG roles are turned off in this server. An admin can enable them in /config.');
+    throw new BotError('DISABLED', 'FG roles are turned off in this server. A whitelisted member can enable them in /config.');
   }
   const patch = {};
   if (name) patch.name = name;
@@ -793,7 +779,7 @@ export async function createFgRoleFor(guild, actor, target, name) {
 
 export async function addExistingFgRole(guild, actor, role, target) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can add an existing role as an FG role.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can add an existing role as an FG role.');
   }
   if (!role || role.id === guild.id || role.managed) {
     throw new BotError('BAD_INPUT', "That role can't be an FG role.");
@@ -905,6 +891,15 @@ export function prepareShareOffer(guild, sharer, recipient) {
 }
 
 export async function acceptShareOffer(guild, ownerId, recipient, sharerId) {
+  // Re-check at click time: the sharer must still be allowed to share
+  // this role (owner, still authed, or whitelisted).
+  if (sharerId && sharerId !== ownerId
+    && !listPersonalAuth(guild.id, ownerId).some((row) => row.user_id === sharerId)) {
+    const sharer = await guild.members.fetch(sharerId).catch(() => null);
+    if (!sharer || !isFgAdmin(guild, sharer)) {
+      throw new BotError('MISSING_PERMISSION', 'This FG role offer is no longer valid.');
+    }
+  }
   // Re-check at click time: tag or earned VC perm required.
   const { eligible } = await memberEligibility(guild, recipient);
   if (!eligible) throw new BotError('NOT_ELIGIBLE', FG_QUALIFY_MESSAGE);
@@ -1023,7 +1018,7 @@ export function fgRoleList(guild) {
 
 export async function cleanupFgRoles(guild, actor) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can clean up FG roles.');
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can clean up FG roles.');
   }
   let removed = 0; let stale = 0; const failed = [];
   for (const row of listPersonalRoles(guild.id)) {
@@ -1095,7 +1090,7 @@ export function prepareAuthAdd(guild, actor, target) {
   }
   const ownerId = shareableOwnerFor(guild, actor);
   if (actor.id !== ownerId && !isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or an admin can authorise sharers.');
+    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or a whitelisted member can authorise sharers.');
   }
   const targetOwns = getPersonalRole(guild.id, target.id);
   const decision = authAddDecision({
@@ -1123,7 +1118,7 @@ export function applyAuthAdd(guild, actor, target, ownerId, { move = false } = {
 export function removeAuthSharer(guild, actor, target) {
   const ownerId = shareableOwnerFor(guild, actor);
   if (actor.id !== ownerId && !isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or an admin can remove authorised sharers.');
+    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or a whitelisted member can remove authorised sharers.');
   }
   if (target.id === ownerId) {
     throw new BotError('BAD_INPUT', "The FG role owner can't be removed from sharing their own role.");
@@ -1141,6 +1136,14 @@ export function authList(guild, actor, roleIdHint = null) {
     const row = getPersonalRoleByRoleId(guild.id, roleIdHint);
     if (!row) throw new BotError('NOT_FOUND', "That isn't an FG role.");
     ownerId = row.user_id;
+    // Listing another role's sharers: its owner, an authed sharer of
+    // it, or a whitelisted member (matches the help gate).
+    const authed = listPersonalAuth(guild.id, ownerId)
+      .some((auth) => auth.user_id === actor.id);
+    if (actor.id !== ownerId && !authed && !isFgAdmin(guild, actor)) {
+      throw new BotError('MISSING_PERMISSION',
+        "Only that FG role's owner, its authorised sharers, or a whitelisted member can list who can share it.");
+    }
   } else {
     ownerId = shareableOwnerFor(guild, actor);
   }

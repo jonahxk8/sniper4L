@@ -158,11 +158,13 @@ test('cleanup eligibility never touches untracked/active roles', async () => {
 });
 
 test('help categories cover the bot and hide admin from members', async () => {
-  const { HELP_CATEGORIES } = await import('../src/helpData.js');
-  const values = HELP_CATEGORIES.map((c) => c.value);
-  for (const v of ['tag', 'fg', 'voice', 'guard', 'icon']) assert.ok(values.includes(v), v);
-  assert.ok(HELP_CATEGORIES.some((c) => c.adminOnly));
-  const all = HELP_CATEGORIES.flatMap((c) => c.commands.map((x) => x.usage)).join(' ');
+  const { HELP_CATEGORIES, visibleHelpCategories } = await import('../src/helpData.js');
+  const { deriveCaps } = await import('../src/capabilities.js');
+  const values = HELP_CATEGORIES.map((c) => c.key);
+  for (const v of ['tag', 'fg', 'voice', 'guard', 'icon', 'admin']) assert.ok(values.includes(v), v);
+  const memberCategories = visibleHelpCategories(deriveCaps({})).map((c) => c.key);
+  assert.deepEqual(memberCategories, ['fg', 'tag']);
+  const all = HELP_CATEGORIES.flatMap((c) => c.entries.map((x) => `${x.slash} ${x.prefix ?? ''}`)).join(' ');
   assert.ok(all.includes(',fg'));
   assert.ok(!all.includes(',rr'));
   assert.ok(!all.includes('/token'));

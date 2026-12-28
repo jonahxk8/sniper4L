@@ -1,7 +1,7 @@
 import { ChannelType, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { getRepConfig, upsertRepConfig } from '../database.js';
 import { BotError } from '../errors.js';
-import { checkManageGuild } from '../permissions.js';
+import { checkWhitelisted } from '../permissions.js';
 import { colors, makeEmbed, normalizeHex } from '../ui.js';
 import { disableVanityRewards, ensureRepRole, reconcileCachedVanityPresences } from '../repRewards.js';
 import { refreshVoiceAwards, syncVoiceSessions } from '../voiceAwards.js';
@@ -44,7 +44,7 @@ export const data = new SlashCommandBuilder()
 
 function assertGuildPermissions(interaction, requirement = 'none') {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command can only be used in a server.');
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   if (requirement !== 'none') {
     const me = interaction.guild.members.me;

@@ -11,7 +11,8 @@ import {
 } from '../database.js';
 import { BotError } from '../errors.js';
 import { logEvent, logSettings, setLogSettings } from '../logs.js';
-import { checkManageGuild } from '../permissions.js';
+import { checkWhitelisted } from '../permissions.js';
+import { checkGate } from '../capabilities.js';
 import { ensureRepRole } from '../repRewards.js';
 import { colors } from '../ui.js';
 import { initializeGuard } from '../vanityGuard.js';
@@ -350,7 +351,7 @@ async function applySetup(client, guild, state) {
 
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
   const state = getState(interaction.guild, interaction.user.id);
   state.pendingLines = null;
@@ -365,16 +366,6 @@ export async function handleSetupComponent(interaction, client) {
   if (guildId !== interaction.guildId) return;
   const guild = interaction.guild;
 
-  if (action === 'close') {
-    await interaction.update({
-      ...configContainer({
-        title: 'Setup',
-        description: 'Closed. Run /setup any time to change modules, /doctor to verify.',
-        footer: guild.name,
-      }),
-    });
-    return;
-  }
   if (ownerId !== interaction.user.id) {
     await interaction.reply({
       ephemeral: true,
@@ -387,8 +378,18 @@ export async function handleSetupComponent(interaction, client) {
     });
     return;
   }
-  const error = checkManageGuild(interaction);
+  const error = checkWhitelisted(interaction);
   if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (action === 'close') {
+    await interaction.update({
+      ...configContainer({
+        title: 'Setup',
+        description: 'Closed. Run /setup any time to change modules, /doctor to verify.',
+        footer: guild.name,
+      }),
+    });
+    return;
+  }
   const state = getState(guild, interaction.user.id);
   const showSetup = () => interaction.update(setupView(client, guild, state));
 
@@ -460,12 +461,12 @@ export async function handleSetupComponent(interaction, client) {
   }
 
   if (action === 'guard-confirm') {
-    if (!process.env.OWNER_ID || interaction.user.id !== process.env.OWNER_ID) {
+    if (checkGate(interaction, 'owner') !== null) {
       await interaction.reply({
         ephemeral: true,
         embeds: [bleedEmbed(client, {
           title: 'Owner only',
-          summary: 'Only the configured bot owner can save the guard baseline. Everything else from setup was already applied — use "Finish without Guard", or ask the owner to run /guard setup.',
+          summary: 'Only the server owner or the configured bot owner can save the guard baseline. Everything else from setup was already applied — use "Finish without Guard", or ask the owner to run /guard setup.',
           alert: true,
           accent: colors.warning,
           footer: guild.name,
