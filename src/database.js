@@ -238,6 +238,68 @@ db.exec(`
     updated_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS personal_role_config (
+    guild_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    anchor_role_id TEXT,
+    allow_hoist INTEGER NOT NULL DEFAULT 1,
+    allow_mentionable INTEGER NOT NULL DEFAULT 1,
+    allow_icon INTEGER NOT NULL DEFAULT 1,
+    max_shares INTEGER NOT NULL DEFAULT 10,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS personal_roles (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role_id TEXT,
+    name TEXT,
+    color TEXT,
+    hoist INTEGER NOT NULL DEFAULT 0,
+    mentionable INTEGER NOT NULL DEFAULT 0,
+    icon_url TEXT,
+    unicode_emoji TEXT,
+    share_open INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 0,
+    remove_after INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_personal_roles_guild ON personal_roles(guild_id);
+  CREATE INDEX IF NOT EXISTS idx_personal_roles_role ON personal_roles(guild_id, role_id);
+
+  CREATE TABLE IF NOT EXISTS personal_role_shares (
+    guild_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, owner_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_personal_shares_owner ON personal_role_shares(guild_id, owner_id);
+  CREATE INDEX IF NOT EXISTS idx_personal_shares_user ON personal_role_shares(guild_id, user_id);
+
+  CREATE TABLE IF NOT EXISTS icon_config (
+    guild_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    interval_minutes INTEGER NOT NULL DEFAULT 30,
+    current_index INTEGER NOT NULL DEFAULT -1,
+    next_run_at INTEGER,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS icon_images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    added_by TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_icon_images_guild ON icon_images(guild_id, id);
+
   CREATE INDEX IF NOT EXISTS idx_voice_intervals_guild_time ON voice_intervals(guild_id, started_at, ended_at);
   CREATE INDEX IF NOT EXISTS idx_voice_awards_guild_period ON voice_awards(guild_id, period_type, period_key);
 `);
@@ -285,6 +347,9 @@ if (!voiceSessionColumns.has('last_seen_at')) {
   db.exec('ALTER TABLE voice_sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
   db.exec('UPDATE voice_sessions SET last_seen_at = started_at WHERE last_seen_at = 0');
 }
+
+const guardColumns = new Set(db.prepare('PRAGMA table_info(guard_config)').all().map((column) => column.name));
+if (!guardColumns.has('snapshot_json')) db.exec('ALTER TABLE guard_config ADD COLUMN snapshot_json TEXT');
 
 export function getTagConfig(guildId) {
   return db.prepare('SELECT * FROM guild_tag_config WHERE guild_id = ?').get(guildId) ?? null;
@@ -569,6 +634,7 @@ export function getGuardConfig(guildId) {
     enabled: Boolean(row.enabled),
     channel_snapshot: JSON.parse(row.channel_snapshot || '{"channels":[],"categoryMap":{},"channelMap":{}}'),
     allowlist: JSON.parse(row.allowlist || '[]'),
+    snapshot: row.snapshot_json ? JSON.parse(row.snapshot_json) : null,
   };
 }
 
@@ -579,17 +645,19 @@ export function upsertGuardConfig(guildId, patch) {
     vanity_code: null,
     channel_snapshot: { channels: [], categoryMap: {}, channelMap: {} },
     allowlist: [],
+    snapshot: null,
   };
   const value = { ...current, ...patch };
   db.prepare(`
-    INSERT INTO guard_config (guild_id, enabled, server_name, vanity_code, channel_snapshot, allowlist, updated_at)
-    VALUES (@guildId, @enabled, @serverName, @vanityCode, @channelSnapshot, @allowlist, @updatedAt)
+    INSERT INTO guard_config (guild_id, enabled, server_name, vanity_code, channel_snapshot, allowlist, snapshot_json, updated_at)
+    VALUES (@guildId, @enabled, @serverName, @vanityCode, @channelSnapshot, @allowlist, @snapshotJson, @updatedAt)
     ON CONFLICT(guild_id) DO UPDATE SET
       enabled=excluded.enabled,
       server_name=excluded.server_name,
       vanity_code=excluded.vanity_code,
       channel_snapshot=excluded.channel_snapshot,
       allowlist=excluded.allowlist,
+      snapshot_json=excluded.snapshot_json,
       updated_at=excluded.updated_at
   `).run({
     guildId,
@@ -598,6 +666,7 @@ export function upsertGuardConfig(guildId, patch) {
     vanityCode: value.vanity_code,
     channelSnapshot: JSON.stringify(value.channel_snapshot),
     allowlist: JSON.stringify(value.allowlist),
+    snapshotJson: value.snapshot ? JSON.stringify(value.snapshot) : null,
     updatedAt: Date.now(),
   });
   return getGuardConfig(guildId);
@@ -622,4 +691,130 @@ export function updateVoiceAward(guildId, periodType, periodKey, awards) {
       ON CONFLICT(guild_id, period_type) DO UPDATE SET period_key=excluded.period_key
     `).run(guildId, periodType, periodKey);
   });
+}
+
+// --- Personal rep roles (additive) ---
+const PERSONAL_CONFIG_DEFAULTS = Object.freeze({
+  enabled: 1, anchor_role_id: null, allow_hoist: 1,
+  allow_mentionable: 1, allow_icon: 1, max_shares: 10,
+});
+export function getPersonalRoleConfig(guildId) {
+  return db.prepare('SELECT * FROM personal_role_config WHERE guild_id = ?').get(guildId) ?? null;
+}
+export function upsertPersonalRoleConfig(guildId, patch) {
+  const value = { ...PERSONAL_CONFIG_DEFAULTS, ...(getPersonalRoleConfig(guildId) ?? {}), ...patch };
+  db.prepare(`
+    INSERT INTO personal_role_config (guild_id, enabled, anchor_role_id, allow_hoist, allow_mentionable, allow_icon, max_shares, updated_at)
+    VALUES (@guildId, @enabled, @anchor, @hoist, @mentionable, @icon, @maxShares, @updatedAt)
+    ON CONFLICT(guild_id) DO UPDATE SET enabled=excluded.enabled, anchor_role_id=excluded.anchor_role_id,
+      allow_hoist=excluded.allow_hoist, allow_mentionable=excluded.allow_mentionable,
+      allow_icon=excluded.allow_icon, max_shares=excluded.max_shares, updated_at=excluded.updated_at
+  `).run({
+    guildId, enabled: value.enabled ? 1 : 0, anchor: value.anchor_role_id ?? null,
+    hoist: value.allow_hoist ? 1 : 0, mentionable: value.allow_mentionable ? 1 : 0,
+    icon: value.allow_icon ? 1 : 0,
+    maxShares: Math.min(100, Math.max(0, Math.trunc(Number(value.max_shares) || 0))),
+    updatedAt: Date.now(),
+  });
+  return getPersonalRoleConfig(guildId);
+}
+export function getPersonalRole(guildId, userId) {
+  return db.prepare('SELECT * FROM personal_roles WHERE guild_id = ? AND user_id = ?').get(guildId, userId) ?? null;
+}
+export function getPersonalRoleByRoleId(guildId, roleId) {
+  return db.prepare('SELECT * FROM personal_roles WHERE guild_id = ? AND role_id = ?').get(guildId, roleId) ?? null;
+}
+export function listPersonalRoles(guildId) {
+  return db.prepare('SELECT * FROM personal_roles WHERE guild_id = ?').all(guildId);
+}
+export function upsertPersonalRole(guildId, userId, patch) {
+  const current = getPersonalRole(guildId, userId);
+  const value = {
+    role_id: null, name: null, color: null, hoist: 0, mentionable: 0,
+    icon_url: null, unicode_emoji: null, share_open: 0, active: 0, remove_after: null,
+    ...(current ?? {}), ...patch,
+  };
+  db.prepare(`
+    INSERT INTO personal_roles (guild_id, user_id, role_id, name, color, hoist, mentionable, icon_url, unicode_emoji, share_open, active, remove_after, created_at, updated_at)
+    VALUES (@guildId, @userId, @roleId, @name, @color, @hoist, @mentionable, @iconUrl, @emoji, @shareOpen, @active, @removeAfter, @createdAt, @updatedAt)
+    ON CONFLICT(guild_id, user_id) DO UPDATE SET role_id=excluded.role_id, name=excluded.name, color=excluded.color,
+      hoist=excluded.hoist, mentionable=excluded.mentionable, icon_url=excluded.icon_url,
+      unicode_emoji=excluded.unicode_emoji, share_open=excluded.share_open, active=excluded.active,
+      remove_after=excluded.remove_after, updated_at=excluded.updated_at
+  `).run({
+    guildId, userId, roleId: value.role_id, name: value.name, color: value.color,
+    hoist: value.hoist ? 1 : 0, mentionable: value.mentionable ? 1 : 0,
+    iconUrl: value.icon_url, emoji: value.unicode_emoji,
+    shareOpen: value.share_open ? 1 : 0, active: value.active ? 1 : 0,
+    removeAfter: value.remove_after ?? null,
+    createdAt: current?.created_at ?? Date.now(), updatedAt: Date.now(),
+  });
+  return getPersonalRole(guildId, userId);
+}
+export function deletePersonalRole(guildId, userId) {
+  db.transaction(() => {
+    db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ?').run(guildId, userId);
+    db.prepare('DELETE FROM personal_roles WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+  });
+}
+export function listExpiredPersonalRoles(now = Date.now()) {
+  return db.prepare('SELECT * FROM personal_roles WHERE active = 1 AND remove_after IS NOT NULL AND remove_after <= ?').all(now);
+}
+export function listPersonalShares(guildId, ownerId) {
+  return db.prepare('SELECT * FROM personal_role_shares WHERE guild_id = ? AND owner_id = ? ORDER BY created_at').all(guildId, ownerId);
+}
+export function addPersonalShare(guildId, ownerId, userId) {
+  db.prepare(`INSERT INTO personal_role_shares (guild_id, owner_id, user_id, created_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, owner_id, user_id) DO NOTHING`).run(guildId, ownerId, userId, Date.now());
+  return listPersonalShares(guildId, ownerId);
+}
+export function removePersonalShare(guildId, ownerId, userId) {
+  return db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ? AND user_id = ?')
+    .run(guildId, ownerId, userId).changes > 0;
+}
+export function clearPersonalShares(guildId, ownerId) {
+  db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ?').run(guildId, ownerId);
+}
+
+// --- Server icon cycler (additive) ---
+export function getIconConfig(guildId) {
+  return db.prepare('SELECT * FROM icon_config WHERE guild_id = ?').get(guildId) ?? null;
+}
+export function upsertIconConfig(guildId, patch) {
+  const value = {
+    enabled: 0, interval_minutes: 30, current_index: -1, next_run_at: null,
+    ...(getIconConfig(guildId) ?? {}), ...patch,
+  };
+  db.prepare(`
+    INSERT INTO icon_config (guild_id, enabled, interval_minutes, current_index, next_run_at, updated_at)
+    VALUES (@guildId, @enabled, @interval, @idx, @nextRun, @updatedAt)
+    ON CONFLICT(guild_id) DO UPDATE SET enabled=excluded.enabled, interval_minutes=excluded.interval_minutes,
+      current_index=excluded.current_index, next_run_at=excluded.next_run_at, updated_at=excluded.updated_at
+  `).run({
+    guildId, enabled: value.enabled ? 1 : 0,
+    interval: Math.max(5, Math.trunc(Number(value.interval_minutes) || 30)),
+    idx: Math.trunc(Number(value.current_index) ?? -1),
+    nextRun: value.next_run_at ?? null, updatedAt: Date.now(),
+  });
+  return getIconConfig(guildId);
+}
+export function listDueIconConfigs(now = Date.now()) {
+  return db.prepare('SELECT * FROM icon_config WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?').all(now);
+}
+export function addIconImage(guildId, { name, mime, fileName, size, addedBy }) {
+  db.prepare('INSERT INTO icon_images (guild_id, name, mime, file_name, size, added_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(guildId, name, mime, fileName, size, addedBy ?? null, Date.now());
+  return db.prepare('SELECT * FROM icon_images WHERE guild_id = ? ORDER BY id DESC LIMIT 1').get(guildId);
+}
+export function listIconImages(guildId) {
+  return db.prepare('SELECT * FROM icon_images WHERE guild_id = ? ORDER BY id').all(guildId);
+}
+export function getIconImage(guildId, id) {
+  return db.prepare('SELECT * FROM icon_images WHERE guild_id = ? AND id = ?').get(guildId, id) ?? null;
+}
+export function deleteIconImage(guildId, id) {
+  return db.prepare('DELETE FROM icon_images WHERE guild_id = ? AND id = ?').run(guildId, id).changes > 0;
+}
+export function clearIconImages(guildId) {
+  db.prepare('DELETE FROM icon_images WHERE guild_id = ?').run(guildId);
 }

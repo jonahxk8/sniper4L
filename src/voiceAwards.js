@@ -1,5 +1,6 @@
 import { getRepConfig, getVoiceAward, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, startVoiceSession, heartbeatVoiceSession, closeVoiceSession, updateVoiceAward, deleteRepRoleGrant } from './database.js';
 import { grantTop10Role, revokeTop10Role, expireRepRoleGrants } from './repRewards.js';
+import { expirePersonalRoles } from './personalRoles.js';
 
 const PACIFIC = 'America/Los_Angeles';
 const WEEKDAY_NUMBER = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
@@ -203,6 +204,9 @@ export function startVoiceAwardServices(client) {
   const expiry = setInterval(() => {
     expireRepRoleGrants(client).catch((error) => {
       console.error('[rep-role]', { action: 'expiry-sweep', outcome: 'failed', error: error.message });
+    });
+    expirePersonalRoles(client).catch((error) => {
+      console.error('[personal-role]', { action: 'expiry-sweep', outcome: 'failed', error: error.message });
     });
   }, 60_000);
   expiry.unref();

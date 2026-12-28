@@ -36,6 +36,9 @@ function assertGuardPermissions(interaction, requireSetup = false) {
     [PermissionFlagsBits.ViewAuditLog, 'View Audit Log'],
     [PermissionFlagsBits.ManageGuild, 'Manage Server'],
     [PermissionFlagsBits.ManageChannels, 'Manage Channels'],
+    [PermissionFlagsBits.ManageRoles, 'Manage Roles'],
+    [PermissionFlagsBits.ManageGuildExpressions, 'Manage Expressions'],
+    [PermissionFlagsBits.ManageWebhooks, 'Manage Webhooks'],
   ]) {
     if (requireSetup && !me?.permissions.has(permission)) {
       throw new BotError('MISSING_PERMISSION', `The bot needs ${label} for Vanity Guard.`);
@@ -62,7 +65,7 @@ export async function execute(interaction, client) {
       return interaction.reply({
         embeds: [makeEmbed(client, {
           title: 'Vanity Guard allowlist',
-          description: `The configured bot owner is always allowed.\n${users}`,
+          description: `The server owner and configured bot owner are always allowed.\n${users}`,
           accent: colors.info,
           footer: interaction.guild.name,
         })],
@@ -98,7 +101,7 @@ export async function execute(interaction, client) {
     return interaction.editReply({
       embeds: [makeEmbed(client, {
         title: 'Vanity Guard enabled',
-        description: 'The current server name, vanity URL, channel/category structure, topics, and permission overwrites are saved as this server’s baseline. Non-allowlisted edits to those settings are restored when the actor can be verified in audit logs.',
+        description: 'Server settings (name, icon, vanity, description, banner/splash, AFK/system channels, verification), channels/categories + overwrites, roles, emojis, stickers, and webhooks are saved as the baseline. Only the server owner, the configured bot owner, and allowlisted users may change them; everyone else\'s changes are reverted, including changes whose actor cannot be verified in audit logs after retries. The bot never reverts its own actions.',
         accent: colors.success,
         fields: [
           { name: 'Saved channels/categories', value: String(config.channel_snapshot.channels.length), inline: true },
@@ -141,7 +144,7 @@ export async function execute(interaction, client) {
         { name: 'Vanity URL', value: config.vanity_code ? `discord.gg/${config.vanity_code}` : 'None saved', inline: true },
         { name: 'Channels/categories', value: String(config.channel_snapshot.channels.length), inline: true },
         { name: 'Allowlisted users', value: String(config.allowlist.length), inline: true },
-        { name: 'Limits', value: 'Deleted message history and original channel IDs cannot be restored. Unverified audit actors are reported without automatic edits.', inline: false },
+        { name: 'Limits', value: 'Deleted message history, original IDs, managed/integration roles, and webhook tokens cannot be restored; those are reported to the owner. Unverified changes are reverted automatically.', inline: false },
       ],
       footer: interaction.guild.name,
     })],

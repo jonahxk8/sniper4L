@@ -10,7 +10,14 @@ import { acknowledgeError } from './errors.js';
 import { getGuardConfig, getTagConfig, flushDatabase } from './database.js';
 import { colors, makeEmbed } from './ui.js';
 import { reconcileGuild, reconcileGuildMember } from './tagReconcile.js';
-import { handleChannelCreate, handleChannelDelete, handleChannelUpdate, handleGuildUpdate } from './vanityGuard.js';
+import {
+  handleChannelCreate, handleChannelDelete, handleChannelUpdate, handleEmojiCreate,
+  handleEmojiDelete, handleEmojiUpdate, handleGuildUpdate, handleRoleCreate, handleRoleDelete,
+  handleRoleUpdate, handleStickerCreate, handleStickerDelete, handleStickerUpdate, handleWebhookUpdate, initializeGuard,
+} from './vanityGuard.js';
+import { handlePrefixMessage } from './prefixCommands.js';
+import { startIconCyclerService } from './iconCycler.js';
+import { handleOwnerLeft, handlePersonalRoleDeleted } from './personalRoles.js';
 import { handleVoiceStateUpdate, startVoiceAwardServices } from './voiceAwards.js';
 import { handleVoiceAuditEntry } from './voiceAbuse.js';
 import { applyTop10VoicePermissions, applyVanityVoicePermissions, reconcileVanityPresence } from './repRewards.js';
@@ -32,6 +39,10 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildModeration,
     GatewayIntentBits.GuildPresences,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildExpressions,
+    GatewayIntentBits.GuildWebhooks,
   ],
 });
 client.commands = new Collection();
@@ -61,8 +72,12 @@ client.once(Events.ClientReady, async (c) => {
     console.error('[boot] command registration failed:', e.message);
   }
   startVoiceAwardServices(client);
+  startIconCyclerService(client);
   for (const guild of client.guilds.cache.values()) {
     if (!getGuardConfig(guild.id)?.enabled) continue;
+    await initializeGuard(guild).catch((error) => {
+      console.error('[guard]', { guildId: guild.id, action: 'startup-snapshot', outcome: 'failed', error: error.message });
+    });
     await guild.channels.fetch().catch((error) => {
       console.error('[vanity-guard]', { guildId: guild.id, action: 'startup-channel-fetch', outcome: 'failed', error: error.message });
     });
@@ -85,15 +100,25 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await command.execute(interaction, client);
       return;
     }
-    if (interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu() || interaction.isButton()) {
-      if (interaction.customId.startsWith('tag:')) {
+    if (interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu() || interaction.isButton()
+      || interaction.isStringSelectMenu() || interaction.isUserSelectMenu()) {
+      if (interaction.customId.startsWith('cfg:')) {
+        const mod = await import('./commands/config.js');
+        await mod.handleConfigComponent(interaction, client);
+      } else if (interaction.customId.startsWith('rr:')) {
+        const mod = await import('./commands/rr.js');
+        await mod.handleShareButton(interaction, client);
+      } else if (interaction.customId.startsWith('tag:')) {
         const mod = await import('./commands/tag.js');
         await mod.handleTagComponent(interaction, client);
       }
       return;
     }
     if (interaction.isModalSubmit()) {
-      if (interaction.customId.startsWith('tag-modal:')) {
+      if (interaction.customId.startsWith('cfg-modal:')) {
+        const mod = await import('./commands/config.js');
+        await mod.handleConfigModal(interaction, client);
+      } else if (interaction.customId.startsWith('tag-modal:')) {
         const mod = await import('./commands/tag.js');
         await mod.handleTagModal(interaction, client);
       }
@@ -184,6 +209,42 @@ client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
     await handleVoiceAuditEntry(client, entry);
   } catch (error) {
     console.error('[voice-abuse]', { guildId: guild.id, userId: entry.executorId ?? null, action: 'audit-entry', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.MessageCreate, async (message) => {
+  try {
+    await handlePrefixMessage(message, client);
+  } catch (error) {
+    console.error('[prefix]', { guildId: message.guildId, userId: message.author?.id, error: error.message });
+  }
+});
+
+const guardEvent = (label, handler) => async (...args) => {
+  try { await handler(client, ...args); } catch (error) {
+    console.error('[guard]', { action: label, outcome: 'failed', error: error.message });
+  }
+};
+client.on(Events.GuildRoleCreate, guardEvent('role-create', handleRoleCreate));
+client.on(Events.GuildRoleDelete, async (role) => {
+  try {
+    const wasPersonal = await handlePersonalRoleDeleted(role.guild, role.id);
+    if (!wasPersonal) await handleRoleDelete(client, role);
+  } catch (error) {
+    console.error('[guard]', { action: 'role-delete', outcome: 'failed', error: error.message });
+  }
+});
+client.on(Events.GuildRoleUpdate, guardEvent('role-update', handleRoleUpdate));
+client.on(Events.GuildEmojiCreate, guardEvent('emoji-create', handleEmojiCreate));
+client.on(Events.GuildEmojiDelete, guardEvent('emoji-delete', handleEmojiDelete));
+client.on(Events.GuildEmojiUpdate, guardEvent('emoji-update', handleEmojiUpdate));
+client.on(Events.GuildStickerCreate, guardEvent('sticker-create', handleStickerCreate));
+client.on(Events.GuildStickerDelete, guardEvent('sticker-delete', handleStickerDelete));
+client.on(Events.GuildStickerUpdate, guardEvent('sticker-update', handleStickerUpdate));
+client.on(Events.WebhooksUpdate, guardEvent('webhook-update', handleWebhookUpdate));
+client.on(Events.GuildMemberRemove, async (member) => {
+  try { await handleOwnerLeft(member.guild, member.id); } catch (error) {
+    console.error('[personal-role]', { guildId: member.guild.id, userId: member.id, action: 'member-remove', error: error.message });
   }
 });
 

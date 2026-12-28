@@ -4,6 +4,7 @@ import { badgeName, buildAdoptionMessage, parseBadgeHash, primaryGuildState, rea
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
 import { reconcileTagRepRole } from './repRewards.js';
+import { restorePersonalRole, schedulePersonalRemoval } from './personalRoles.js';
 
 const guildLocks = new Map();
 const memberLocks = new Map();
@@ -93,6 +94,9 @@ async function reconcileMember(client, guild, member) {
       changed = true;
       try {
         await reconcileTagRepRole(guild, fresh, 'adopted');
+        await restorePersonalRole(guild, fresh).catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'restore', outcome: 'failed', error: error.message });
+        });
       } catch (error) {
         console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'grant', outcome: 'failed', error: error.message });
       }
@@ -151,6 +155,7 @@ async function reconcileMember(client, guild, member) {
       changed = true;
       try {
         await reconcileTagRepRole(guild, fresh, 'dropped');
+        schedulePersonalRemoval(guild.id, member.id);
       } catch (error) {
         console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'schedule-removal', outcome: 'failed', error: error.message });
       }

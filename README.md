@@ -2,7 +2,7 @@
 
 ## Local
 1. Create an app at https://discord.com/developers/applications, add a bot, copy the token to `BOT_TOKEN`.
-2. Enable the Server Members Intent for member reconciliation.
+2. Enable the **Server Members**, **Presence**, and **Message Content** privileged intents in the Developer Portal (Bot tab). Message Content is required for the `,rr` prefix commands — if it is off, Discord will refuse the login. Slash commands (`/rr`, `/config`, etc.) work either way once the bot is online.
 3. Invite it with `bot`, `applications.commands`, and the permissions described below.
 4. Put your user ID in `OWNER_ID`.
 5. `npm install && npm start`
@@ -32,11 +32,13 @@ Daily Top 10 ranks connected voice time during the previous Pacific calendar day
 
 The voice abuse guard watches audit-log actions by Top 10 and Vanity VC reward holders. When a user reaches the configured action threshold in the rolling window, the bot removes the implicated reward roles if it granted them and attempts to restore audited mute/deafen changes. Manually assigned roles are preserved. Discord does not let the bot undo a disconnect or restore a user's previous voice connection.
 
-## Vanity Guard
+## Guard (audit-log protection)
 
-Run `/guard setup` separately in every server to save a baseline and enable restoration. Only the configured `OWNER_ID` can set it up, disable it, or change its allowlist. It monitors the server name, vanity URL, channel/category creation and deletion, names, types, topics, and permission overwrites. `/guard whitelist add user` and `/guard whitelist remove user` configure a per-server allowlist; the configured `OWNER_ID` is always allowed. Accepted owner/allowlisted edits update that server's baseline. Disable and set up again to intentionally capture a new baseline. The guard DMs `OWNER_ID` when it restores or cannot verify a change.
+Run `/guard setup` separately in every server (configured `OWNER_ID` only), or use `/config` → Guard. Setup saves a baseline of: server settings (name, icon, vanity URL, description, banner/splash, AFK/system/rules/updates channels, verification level, content filter, notification default, locale), channels/categories (names, topics, positions, permission overwrites), roles (name, color, hoist, mentionable, permissions, position, icon/emoji, saved members), emojis, stickers, and webhooks.
 
-The bot cannot prevent privileged users from attempting changes; it can only restore the monitored settings after a verifiable audit-log event. It needs View Audit Log, Manage Server, and Manage Channels. If audit attribution is unavailable, the bot alerts the owner and does not make an automatic change. Deleted message history cannot be recovered, and recreated channels receive new IDs. Backups are stored in the persistent SQLite database under `DATA_DIR`.
+Only the **server owner**, the configured `OWNER_ID`, and allowlisted users (`/guard whitelist add user`, or `/config` → Guard) may change guarded settings; their accepted edits update the baseline. Everyone else's guarded changes are reverted. If the bot cannot verify who made a change after audit-log retries, it **reverts the change automatically** and DMs `OWNER_ID`. The bot never reverts its own actions (rep/personal role grants, icon cycler, guard restores) and never fights the server owner. Reverts are deduped/cooled down so they cannot loop.
+
+Limits, honestly: deleted message history cannot be recovered; recreated channels/roles/emojis/stickers get new IDs; managed/integration roles cannot be recreated; a deleted webhook's original token/URL cannot be restored (the owner is alerted with the webhook name/channel); webhook and role avatars/icons are restored only where Discord accepts the saved image. Member moderation (bans, kicks, timeouts, manual role assignments) and message deletions are **not** reverted. Needs View Audit Log, Manage Server, Manage Channels, Manage Roles, Manage Expressions, and Manage Webhooks. Disable and set up again (or Refresh baseline in `/config`) to intentionally capture a new baseline.
 
 ## Multi-server support
 
@@ -46,6 +48,40 @@ Application commands are registered globally. Tag settings, Rep settings, Guard 
 - Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
 - SQLite runs through a WebAssembly build, so Railway install does not require Python or a native compiler.
 - A bot cannot set/change Server Tags or make members wear them. Vanity Guard can restore a saved vanity URL when supported by Discord's API and the bot's permissions.
-- Required gateway intents: Server Members, Guild Voice States, Guild Moderation, and Guild Presences. Server Members and Guild Presences must also be enabled in the Developer Portal.
-- Required permissions depend on enabled features: Manage Server, Manage Roles, Manage Channels, View Audit Log, and Mute/Deafen/Move Members for voice rewards and abuse rollback.
+- Required gateway intents: Guilds, Server Members, Guild Voice States, Guild Moderation, Guild Presences, Guild Messages, Message Content, Guild Expressions, and Guild Webhooks. Server Members, Guild Presences, and Message Content are privileged and must be enabled in the Developer Portal before deploying, or Discord refuses the login.
+- Required permissions depend on enabled features: Manage Server, Manage Roles, Manage Channels, View Audit Log, Manage Expressions, Manage Webhooks, and Mute/Deafen/Move Members for voice rewards and abuse rollback.
 - The optional `USER_TOKEN` is retained only for existing read-only REST checks; it is not used to change vanity URLs, tags, or server settings.
+
+## Simple setup
+
+Run **`/config`** and pick a category — Server Tag, Rep / Personal Roles, Voice Rewards, Guard, Icon Cycler. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
+
+## Personal rep roles (`,rr`)
+
+Members wearing this server's tag can make their own personal role, bleed/greed booster-role style. Roles are created on demand (never mass-created); Discord caps a server at 250 roles, and creation fails with a clean message at the cap. Personal roles sit just below an admin-chosen anchor role (or below the bot's role) and have no permissions.
+
+- `,rr` / `/rr view` — view your role and settings
+- `,rr create [name]` / `/rr create` — create it
+- `,rr name <name>`, `,rr color #RRGGBB`, `,rr hoist on|off`, `,rr mentionable on|off`
+- `,rr icon <emoji|https image url|clear>` (or attach an image) — role icons need a level-2 boosted server; unicode emoji works without it
+- `,rr share` / `/rr share` — post a bleed-style claim embed with Claim/Remove buttons
+- `,rr unshare [@user]`, `,rr shares`, `,rr reset`, `,rr delete` (slash equivalents exist for all)
+
+Sharing: anyone can claim a shared role up to the admin's max-shares limit. If the owner drops/switches the tag, the role and its shares are kept for the same 3-hour grace as the Rep role, then removed from the owner and all holders; saved settings stay, so re-adopting the tag restores the role and its holders. Deleting the role or leaving the server also removes it from holders. Admins control enable/anchor/hoist/mentionable/icon/max-shares in `/config` → Rep, or `/rr config`.
+
+Prefix commands need the Message Content intent (see Local setup). Slash `/rr` commands do not.
+
+## Voice roles are separate
+
+`Top 10 VC` and `Vanity VC` are two separate roles with separate permissions (Top 10: view/connect/mute/deafen/move; Vanity VC: mute/deafen), created separately by `/rep setup` or `/config` → Voice Rewards → Create/repair roles. Existing role IDs and settings are preserved.
+
+## Server icon cycler
+
+Admins (Manage Server) save images/GIFs and the bot cycles them as the server icon:
+
+- `/icon add` with an attachment or https URL (PNG/JPG/GIF/WebP, 8MB max, 50 icons max)
+- `/icon list`, `/icon remove <id>`, `/icon clear`
+- `/icon interval <minutes>` — hard minimum **5 minutes**
+- `/icon start`, `/icon stop`, `/icon next`, `/icon status` (also in `/config` → Icon Cycler)
+
+Files are stored byte-for-byte under `DATA_DIR/icons/` — never re-encoded — so animated and transparent GIFs stay animated and transparent. The schedule (next run time) is stored in the database and survives restarts; Discord rate limits/errors back off instead of crash-looping. Animated server icons need a level-1 boosted server; without it Discord may reject GIF icons. The guard baseline follows the cycler, so the guard never reverts the bot's own icon changes.
