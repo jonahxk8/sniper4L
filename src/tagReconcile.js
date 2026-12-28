@@ -1,6 +1,6 @@
 import { Collection } from 'discord.js';
 import {
-  db, getTagConfig, getTagMember, tagAnnouncementChannelId, tagLogChannelId,
+  db, getTagConfig, getTagMember, tagLogChannelId,
   upsertTagConfig, upsertTagMember,
 } from './database.js';
 import { personLabel } from './bleed.js';
@@ -8,7 +8,8 @@ import { logEvent } from './logs.js';
 import {
   recordAdoption, recordDrop, removeMilestoneRoles, sendWelcomeBackDm, streakDays,
 } from './streaks.js';
-import { badgeName, buildAdoptionMessage, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
+import { badgeName, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
+import { sendRepThanks, setThanksState } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
 import { reconcileTagRepRole } from './repRewards.js';
@@ -126,26 +127,14 @@ async function reconcileMember(client, guild, member) {
           console.warn('[tag-role]', { guildId: guild.id, userId: member.id, action: 'grant', outcome: 'skipped', reason: check.reason });
         }
       }
-      if (config.adoption_message) {
-        const channelId = tagAnnouncementChannelId(config);
-        const channel = channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
-        if (channel?.isTextBased()) {
-          const text = buildAdoptionMessage(config.adoption_message, {
-            user: fresh,
-            userMention: `<@${fresh.id}>`,
-            userName: fresh.displayName,
-            tag: primary.tag ?? '',
-            badge: badgeName(parsed.badgeType),
-            server: guild.name,
-          });
-          if (text) {
-            await channel.send({
-              content: text,
-              allowedMentions: { parse: [], users: [fresh.id], roles: [] },
-            }).catch(() => {});
-          }
-        }
-      }
+      // Minimal thank-you + earned perks in the announcement channel
+      // (falls back to log channel). Confirmed transition only — unknown
+      // data returned earlier and never triggers this.
+      await sendRepThanks(client, guild, fresh, {
+        kind: 'adopted', tag: primary.tag ?? null, badgeType: parsed.badgeType,
+      }).catch((error) => {
+        console.error('[rep-thanks]', { guildId: guild.id, userId: member.id, action: 'announce', outcome: 'failed', error: error.message });
+      });
       if (config.log_adopt_drop) {
         logEvent(client, guild, 'tag', {
           channelId: tagLogChannelId(config),
@@ -168,6 +157,7 @@ async function reconcileMember(client, guild, member) {
       // Fold the finished session into total_wearing_ms before the final
       // upsert clears wearing_state (upsert preserves the streak columns).
       recordDrop(guild.id, member.id, dropAt);
+      setThanksState(guild.id, member.id, 'tier', { lastValue: 'Bronze' });
       try {
         await reconcileTagRepRole(guild, fresh, 'dropped');
         schedulePersonalRemoval(guild.id, member.id);

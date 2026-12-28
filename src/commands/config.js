@@ -30,6 +30,7 @@ import {
   setGuardSubEnabled,
 } from '../vanityGuard.js';
 import { fgSettings, setFgSettings, validTimezone } from '../fgActivity.js';
+import { repThanksPreview, repThanksSettings, setRepThanksSettings } from '../repThanks.js';
 
 export const CATEGORIES = Object.freeze([
   { value: 'tag', label: 'Server Tag', description: 'Tag detection, reward role, logs' },
@@ -94,6 +95,7 @@ function homeView(client, guild, userId) {
 
 function tagView(client, guild, userId) {
   const config = getTagConfig(guild.id) ?? upsertTagConfig(guild.id, {});
+  const thanks = repThanksSettings(guild.id);
   return configContainer({
     title: 'Server Tag', icon: '🏷️',
     description: 'Tag wearers get the reward role and can make an FG role with ,fg create.',
@@ -101,12 +103,20 @@ function tagView(client, guild, userId) {
       { name: 'Tag Detection', on: Boolean(config.enabled), subtext: `Tag: ${config.observed_tag ?? 'Unknown'} · Badge: ${badgeName(config.observed_badge_type)}` },
       { name: 'Remove Role on Drop', on: Boolean(config.remove_on_drop) },
       { name: 'Adopt/Drop Logs', on: Boolean(config.log_adopt_drop) },
+      { name: 'Thank-You Announcements', on: thanks.enabled, subtext: 'Minimal thanks + earned perks when someone reps' },
+      { name: 'Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the thank-you (announcement is the main surface)' },
+      { name: 'Show Perks', on: thanks.showPerks, subtext: 'List earned perks in the thank-you' },
     ],
     select: { customId: cid(guild.id, userId, 'tag', 'module'), placeholder: 'Edit a module', options: [
       { label: 'Tag Detection', value: 'toggle-system' },
       { label: 'Remove Role on Drop', value: 'toggle-drop' },
       { label: 'Adopt/Drop Logs', value: 'toggle-log' },
       { label: 'Adoption Message', value: 'message' },
+      { label: 'Thank-You Announcements', value: 'toggle-thanks' },
+      { label: 'Thank-You DM', value: 'toggle-thanks-dm' },
+      { label: 'Show Perks', value: 'toggle-thanks-perks' },
+      { label: 'Thank-You Cooldown', value: 'thanks-cooldown' },
+      { label: 'Preview Thank-You', value: 'thanks-preview' },
     ] },
     extraRows: [
       new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
@@ -123,6 +133,8 @@ function tagView(client, guild, userId) {
       row(`Reward Role: ${roleMention(guild, config.reward_role_id)}`, 'Granted to members wearing the tag', toggleButton(cid(guild.id, userId, 'tag', 'toggle-system'), Boolean(config.enabled))),
       row(`Announcement Channel: ${config.announcement_channel_id ? `<#${config.announcement_channel_id}>` : tagAnnouncementChannelId(config) ? `Using log channel <#${tagAnnouncementChannelId(config)}>` : 'Not set'}`, 'Public adoption/thank-you messages. Clear the picker to fall back to the log channel.', editButton(cid(guild.id, userId, 'tag', 'message'), '✎ Edit')),
       row(`Log Channel: ${config.log_channel_id ? `<#${config.log_channel_id}>` : 'Not set'}`, 'Adopt/drop logs only', toggleButton(cid(guild.id, userId, 'tag', 'toggle-log'), Boolean(config.log_adopt_drop))),
+      row(`Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat thank-you per member inside this window (0 = off)', editButton(cid(guild.id, userId, 'tag', 'thanks-cooldown'), '✎ Edit')),
+      row('Preview Thank-You', 'See the exact embed with your live perks', viewButton(cid(guild.id, userId, 'tag', 'thanks-preview'), 'Preview')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'tag'),
   });
@@ -501,7 +513,17 @@ export async function handleConfigComponent(interaction, client) {
     else if (action === 'toggle-system') upsertTagConfig(guild.id, { enabled: !config.enabled });
     else if (action === 'toggle-drop') upsertTagConfig(guild.id, { remove_on_drop: !config.remove_on_drop });
     else if (action === 'toggle-log') upsertTagConfig(guild.id, { log_adopt_drop: !config.log_adopt_drop });
-    else if (action === 'message') {
+    else if (action === 'toggle-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id).enabled });
+    else if (action === 'toggle-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id).dmEnabled });
+    else if (action === 'toggle-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id).showPerks });
+    else if (action === 'thanks-cooldown') {
+      return interaction.showModal(modal(guild.id, userId, 'tag', 'thanks-cooldown', 'Thank-you cooldown', [
+        { id: 'hours', label: 'Hours between thank-yous (0-720, 0 = off)', max: 3, value: String(repThanksSettings(guild.id).cooldownHours) },
+      ]));
+    } else if (action === 'thanks-preview') {
+      const member = interaction.member ?? { id: userId, displayName: interaction.user.username, user: interaction.user };
+      return interaction.reply({ ephemeral: true, embeds: [repThanksPreview(client, guild, member)] });
+    } else if (action === 'message') {
       return interaction.showModal(modal(guild.id, userId, 'tag', 'message', 'Adoption message', [
         { id: 'message', label: 'Message ({user.mention} {tag} {server})', paragraph: true, required: false, max: 1000, value: config.adoption_message ?? '' },
       ]));
@@ -687,7 +709,13 @@ export async function handleConfigModal(interaction, client) {
   if (action === 'module' && interaction.values?.[0]) action = interaction.values[0];
   const value = (id) => interaction.fields.getTextInputValue(id).trim();
 
-  if (category === 'tag' && action === 'message') {
+  if (category === 'tag' && action === 'thanks-cooldown') {
+    const hours = Number(value('hours'));
+    if (!Number.isFinite(hours) || hours < 0 || hours > 720) {
+      throw new BotError('BAD_INPUT', 'Cooldown must be 0-720 hours (0 turns it off).');
+    }
+    setRepThanksSettings(guild.id, { cooldownHours: hours });
+  } else if (category === 'tag' && action === 'message') {
     upsertTagConfig(guild.id, { adoption_message: value('message') || null });
   } else if (category === 'rep' && action === 'max-shares') {
     const max = Number(value('max'));

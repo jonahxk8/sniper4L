@@ -278,29 +278,48 @@ export async function removeMilestoneRoles(client, guild, memberOrId) {
   return removed;
 }
 
+const TIER_RANK = Object.freeze({ Bronze: 0, Silver: 1, Gold: 2, Diamond: 3 });
+
 export async function sweepMilestones(client, guild, { now = Date.now() } = {}) {
   const settings = streakSettings(guild.id);
-  const result = { granted: 0, removed: 0, checked: 0, skipped: 0 };
-  if (!settings.milestonesEnabled) return result;
+  const result = { granted: 0, removed: 0, checked: 0, skipped: 0, thanked: 0 };
+  // Dynamic import: repThanks imports this module for tier/perks.
+  const { getThanksState, sendRepThanks, setThanksState } = await import('./repThanks.js');
 
-  // Backstop removal: grants held by members confirmed not wearing.
-  const grantUserIds = [...new Set(listMilestoneGrants(guild.id).map((g) => g.user_id))];
-  for (const userId of grantUserIds) {
-    const row = getTagMember(guild.id, userId);
-    if (row && ['removed', 'other-guild'].includes(row.wearing_state)) {
-      result.removed += await removeMilestoneRoles(client, guild, userId).catch(() => 0);
+  if (settings.milestonesEnabled) {
+    // Backstop removal: grants held by members confirmed not wearing.
+    const grantUserIds = [...new Set(listMilestoneGrants(guild.id).map((g) => g.user_id))];
+    for (const userId of grantUserIds) {
+      const row = getTagMember(guild.id, userId);
+      if (row && ['removed', 'other-guild'].includes(row.wearing_state)) {
+        result.removed += await removeMilestoneRoles(client, guild, userId).catch(() => 0);
+      }
     }
   }
 
   for (const row of listTagMembers(guild.id)) {
     if (row.wearing_state !== 'wearing') continue;
     const days = streakDays(row, now);
-    const due = milestoneDue(days).filter((milestone) => !getMilestoneGrant(guild.id, row.user_id, milestone));
-    if (!due.length) continue;
+    const tier = tierForDays(days, settings.tierThresholds);
+    const storedTier = getThanksState(guild.id, row.user_id, 'tier')?.last_value ?? null;
+    const tierUp = storedTier !== null
+      && (TIER_RANK[tier.name] ?? 0) > (TIER_RANK[storedTier] ?? 0);
+    const due = settings.milestonesEnabled
+      ? milestoneDue(days).filter((milestone) => !getMilestoneGrant(guild.id, row.user_id, milestone))
+      : [];
+    if (!due.length && !tierUp) {
+      // Baseline / downgrade sync, silently (no announcement spam for
+      // existing members on first sweep after deploy).
+      if (storedTier !== tier.name) {
+        setThanksState(guild.id, row.user_id, 'tier', { lastValue: tier.name });
+      }
+      continue;
+    }
     result.checked++;
     const member = guild.members.cache.get(row.user_id)
       ?? await guild.members.fetch(row.user_id).catch(() => null);
     if (!member || member.user?.bot) { result.skipped++; continue; }
+    const grantedMilestones = [];
     for (const milestone of due) {
       const role = await resolveMilestoneRole(client, guild, milestone, streakSettings(guild.id));
       if (!role || !canManageRole(guild, role).ok) { result.skipped++; continue; }
@@ -315,16 +334,7 @@ export async function sweepMilestones(client, guild, { now = Date.now() } = {}) 
       if (!granted) { result.skipped++; continue; }
       setMilestoneGrant(guild.id, member.id, milestone, role.id);
       result.granted++;
-      const tier = tierForMember(guild.id, member.id, { now });
-      await sendBleedDm(client, member.user, guild, {
-        title: 'Rep milestone reached',
-        summary: `${personLabel(member)} reached **${milestone} days** repping **${guild.name}** and earned <@&${role.id}>.`,
-        fields: [
-          { name: 'Milestone', value: `${milestone} days`, inline: true },
-          { name: 'Current streak', value: `${days}d`, inline: true },
-          { name: 'Tier', value: tier.name, inline: true },
-        ],
-      });
+      grantedMilestones.push({ milestone, role });
       logEvent(client, guild, 'milestones', {
         title: 'Rep milestone reached',
         summary: `${personLabel(member)} reached **${milestone} days** repping **${guild.name}** and was granted <@&${role.id}>.`,
@@ -335,6 +345,16 @@ export async function sweepMilestones(client, guild, { now = Date.now() } = {}) 
         ],
       });
     }
+    // One minimal thank-you per member per sweep: highest milestone
+    // granted wins, else the tier-up. Perks list shows the new tier.
+    if (grantedMilestones.length || tierUp) {
+      const top = grantedMilestones.at(-1);
+      const outcome = await sendRepThanks(client, guild, member, top
+        ? { kind: 'milestone', milestone: top.milestone, previousTier: tierUp ? storedTier : null, now }
+        : { kind: 'tier', previousTier: storedTier, now }).catch(() => null);
+      if (outcome && !outcome.suppressed) result.thanked++;
+    }
+    setThanksState(guild.id, row.user_id, 'tier', { lastValue: tier.name });
   }
   return result;
 }

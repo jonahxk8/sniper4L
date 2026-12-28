@@ -1,8 +1,6 @@
 import { PermissionFlagsBits } from 'discord.js';
 import {
   deleteRepRoleGrant,
-  getTagConfig,
-  tagAnnouncementChannelId,
   getRepConfig,
   getRepRoleGrant,
   isRepRoleSuspended,
@@ -14,10 +12,11 @@ import {
   upsertRepConfig,
 } from './database.js';
 import { BotError } from './errors.js';
-import { buildAdoptionMessage, statusHasVanityCode } from './guildTag.js';
+import { statusHasVanityCode } from './guildTag.js';
+import { sendRepThanks } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { personLabel } from './bleed.js';
-import { logEvent, sendBleedDm } from './logs.js';
+import { logEvent } from './logs.js';
 
 const THREE_HOURS = 3 * 60 * 60 * 1000;
 const roleLocks = new Map();
@@ -246,30 +245,13 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity) {
   const { role, added } = await addRewardRole(guild, member, 'vanity_vc');
   if (!added) return;
 
-  const tagConfig = getTagConfig(guild.id);
-  // Vanity thank-you fallback: vanity channel -> tag announcement channel
-  // (which itself falls back to the tag log channel) -> DM below.
-  const channelId = config.vanity_announcement_channel_id ?? tagAnnouncementChannelId(tagConfig);
-  const channel = channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
-  const message = buildAdoptionMessage(config.vanity_message, {
-    user: member,
-    userMention: `<@${member.id}>`,
-    userName: member.displayName,
-    tag: config.vanity_code,
-    badge: '',
-    server: guild.name,
-  });
-  if (channel?.isTextBased() && message) {
-    await channel.send({
-      content: message,
-      allowedMentions: { parse: [], users: [member.id], roles: [] },
-    }).catch((error) => {
-      console.error('[vanity-reward]', { guildId: guild.id, userId: member.id, action: 'announce', outcome: 'failed', error: error.message });
-    });
-  }
-  await sendBleedDm(client, member.user, guild, {
-    title: 'Vanity VC',
-    summary: `Thanks for repping **${guild.name}** with its vanity URL. ${personLabel(member)} earned the **${role.name}** voice reward.`,
+  // Same minimal thank-you + perks embed as tag adoption. Routing
+  // (vanity channel -> tag announcement -> log) and the DM toggle /
+  // cooldown live in repThanks.
+  await sendRepThanks(client, guild, member, {
+    kind: 'vanity', tag: config.vanity_code,
+  }).catch((error) => {
+    console.error('[vanity-reward]', { guildId: guild.id, userId: member.id, action: 'announce', outcome: 'failed', error: error.message });
   });
   logEvent(client, guild, 'roles', {
     title: 'Vanity VC granted',

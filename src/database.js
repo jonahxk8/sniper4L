@@ -359,6 +359,15 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_bot_logs_guild_time ON bot_logs(guild_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_bot_logs_guild_category ON bot_logs(guild_id, category, created_at);
+  CREATE TABLE IF NOT EXISTS rep_thanks (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    last_at INTEGER,
+    last_value TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, kind)
+  );
   CREATE TABLE IF NOT EXISTS milestone_grants (
     guild_id TEXT NOT NULL, user_id TEXT NOT NULL, milestone_days INTEGER NOT NULL,
     role_id TEXT, granted_at INTEGER NOT NULL,

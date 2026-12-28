@@ -11,6 +11,7 @@ import { dataDirPath, storageReport } from './store.js';
 import { guardSettings } from './vanityGuard.js';
 import { trackingHealth } from './fgActivity.js';
 import { tagTrackingHealth } from './streaks.js';
+import { repThanksSettings } from './repThanks.js';
 
 // /doctor health checks. evaluateDoctorChecks is pure: runDoctor gathers
 // the facts from Discord/disk/DB, the evaluator turns them into checks.
@@ -368,8 +369,9 @@ export async function runDoctor(client, guild) {
           ? ['log channel no longer exists'] : []),
         ...(tag?.announcement_channel_id && !guild.channels.cache.has(tag.announcement_channel_id)
           ? ['announcement channel no longer exists'] : []),
-        ...(tag?.enabled && tag.adoption_message && !tag.announcement_channel_id && !tag.log_channel_id
-          ? ['announcement channel (adoption message has nowhere to post)'] : []),
+        ...(tag?.enabled && repThanksSettings(guild.id).enabled
+          && !tag.announcement_channel_id && !tag.log_channel_id
+          ? ['announcement channel (rep thank-yous have nowhere to post)'] : []),
       ],
       detail: 'Tag detection is on.',
       fix: 'Open /config > Server Tag, or run /setup.',
