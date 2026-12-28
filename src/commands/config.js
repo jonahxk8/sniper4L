@@ -256,12 +256,16 @@ function voiceView(client, guild, userId) {
 function guardView(client, guild, userId) {
   const guard = getGuardConfig(guild.id);
   const settings = guardSettings(guild.id);
-  const allowNames = guard?.allowlist?.length
-    ? guard.allowlist.map((id) => { const m = guild.members.cache.get(id); return m ? personLabel(m) : `<@${id}>`; }).join(' ')
-    : 'None';
-  const trustedNames = settings.trustedBots?.length
-    ? settings.trustedBots.map((id) => { const m = guild.members.cache.get(id); return m ? personLabel(m) : `<@${id}>`; }).join(' ')
-    : 'None';
+  const nameList = (ids) => {
+    if (!ids?.length) return 'None';
+    const shown = ids.slice(0, 8).map((id) => {
+      const m = guild.members.cache.get(id);
+      return m ? personLabel(m) : `<@${id}>`;
+    }).join(' ');
+    return ids.length > 8 ? `${shown} +${ids.length - 8} more` : shown;
+  };
+  const allowNames = nameList(guard?.allowlist);
+  const trustedNames = nameList(settings.trustedBots);
   return configContainer({
     title: 'Antinuke', icon: '🛡️',
     description: 'Whitelist = server owner + configured bot owner + allowlisted members + trusted roles. Whitelisted members can use admin commands and change guarded settings; trusted bots may also change guarded settings. Discord Administrator / Manage Server alone grants nothing. Other changes — including unverified ones — are reverted. The bot never reverts its own actions.',
@@ -345,10 +349,14 @@ function guardSubView(client, guild, userId, mod) {
 
 function guardExemptView(client, guild, userId) {
   const settings = guardSettings(guild.id);
-  const channelNames = (ids) => ids.length
-    ? ids.map((id) => guild.channels.cache.has(id) ? `<#${id}>` : `\`${id}\``).join(' ') : 'None';
-  const roleNames = (ids) => ids.length
-    ? ids.map((id) => guild.roles.cache.has(id) ? `<@&${id}>` : `\`${id}\``).join(' ') : 'None';
+  const mentionList = (ids, cache, format) => {
+    if (!ids.length) return 'None';
+    const shown = ids.slice(0, 8)
+      .map((id) => cache.has(id) ? format(id) : `\`${id}\``).join(' ');
+    return ids.length > 8 ? `${shown} +${ids.length - 8} more` : shown;
+  };
+  const channelNames = (ids) => mentionList(ids, guild.channels.cache, (id) => `<#${id}>`);
+  const roleNames = (ids) => mentionList(ids, guild.roles.cache, (id) => `<@&${id}>`);
   const picker = (action, placeholder, Builder, types = null) => {
     const menu = new Builder().setCustomId(cid(guild.id, userId, 'guard-exempt', action))
       .setPlaceholder(placeholder).setMinValues(0).setMaxValues(25);
@@ -374,13 +382,13 @@ function guardExemptView(client, guild, userId) {
     ],
     rows: [
       row(`Ignored Channels: ${settings.ignoredChannels.length}`, channelNames(settings.ignoredChannels),
-        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view-ignored-channels'), 'View')),
       row(`Ignored Categories: ${settings.ignoredCategories.length}`, channelNames(settings.ignoredCategories),
-        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view-ignored-categories'), 'View')),
       row(`Ignored Roles: ${settings.ignoredRoles.length}`, roleNames(settings.ignoredRoles),
-        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view-ignored-roles'), 'View')),
       row(`Trusted Roles: ${settings.trustedRoles.length}`, roleNames(settings.trustedRoles),
-        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view-trusted-roles'), 'View')),
     ],
     footer: guild.name,
     backButton: editButton(cid(guild.id, userId, 'guard-exempt', 'back-guard'), 'Back'),
@@ -433,11 +441,20 @@ function logsView(client, guild, userId) {
 const VIEWS = { home: homeView, tag: tagView, rep: repView, voice: voiceView, guard: guardView, icon: iconView, logs: logsView };
 
 export function configView(category, client, guild, userId) {
-  if (category === 'guard-exempt') return guardExemptView(client, guild, userId);
-  if (category.startsWith('guard-') && GUARD_SUBTOGGLES[category.slice(6)]) {
-    return guardSubView(client, guild, userId, category.slice(6));
+  try {
+    if (category === 'guard-exempt') return guardExemptView(client, guild, userId);
+    if (category.startsWith('guard-') && GUARD_SUBTOGGLES[category.slice(6)]) {
+      return guardSubView(client, guild, userId, category.slice(6));
+    }
+    return (VIEWS[category] ?? homeView)(client, guild, userId);
+  } catch (error) {
+    console.error('[panel]', {
+      panel: `config:${category}`, guildId: guild?.id ?? null, userId,
+      outcome: 'render-failed', error: error?.message ?? 'Unknown error',
+      stack: error?.stack ?? null,
+    });
+    throw error;
   }
-  return (VIEWS[category] ?? homeView)(client, guild, userId);
 }
 
 function disableComponents(components) {
@@ -746,7 +763,7 @@ export async function handleConfigComponent(interaction, client) {
       'ignored-roles': 'ignoredRoles',
       'trusted-roles': 'trustedRoles',
     }[action];
-    if (action === 'view') return show('guard-exempt');
+    if (action === 'view' || action.startsWith('view-')) return show('guard-exempt');
     if (!key) return;
     setGuardSettings(guild.id, { [key]: interaction.values ?? [] });
     return show('guard-exempt');

@@ -86,7 +86,7 @@ function existingLogChannel(guild) {
     channel.isTextBased() && LOG_CHANNEL_NAMES.includes(channel.name.toLowerCase())) ?? null;
 }
 
-function setupView(client, guild, state) {
+export function setupView(client, guild, state) {
   const guard = getGuardConfig(guild.id);
   const iconCount = listIconImages(guild.id).length;
   const onCount = MODULES.filter((m) => state.toggles[m.key]).length;
@@ -156,7 +156,7 @@ function setupView(client, guild, state) {
   });
 }
 
-function guardConfirmView(guild, state, lines) {
+export function guardConfirmView(guild, state, lines) {
   return configContainer({
     title: 'Guard baseline',
     icon: '⚠️',
@@ -193,14 +193,19 @@ function guardConfirmView(guild, state, lines) {
   });
 }
 
-function resultView(guild, userId, lines) {
+export function resultView(guild, userId, lines) {
   return configContainer({
     title: 'Setup complete',
     description: `**${guild.name}** is set up. Run /doctor to verify permissions and hierarchy, /config to fine-tune.`,
-    rows: lines.map((line) => ({
-      label: line.value ? `${line.label} — ${line.value}` : line.label,
-      subtext: line.subtext ?? null,
-    })),
+    rows: [
+      ...lines.slice(0, 24).map((line) => ({
+        label: line.value ? `${line.label} — ${line.value}` : line.label,
+        subtext: line.subtext ?? null,
+      })),
+      ...(lines.length > 24
+        ? [{ label: `+${lines.length - 24} more step(s)`, subtext: 'See /logs for the full setup record.' }]
+        : []),
+    ],
     extraRows: [new ActionRowBuilder().addComponents(
       new ButtonBuilder()
         .setCustomId(cid(guild.id, userId, 'close'))

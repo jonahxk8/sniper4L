@@ -22,24 +22,41 @@ export function mapError(error) {
 export async function acknowledgeError(interaction, client, error, context = {}) {
   const mapped = mapError(error);
   const errorId = randomUUID().slice(0, 8).toUpperCase();
+  const action = context.action ?? interaction.commandName ?? interaction.customId ?? 'interaction';
+  // Panel name for diagnosability: cfg:<guild>:<user>:<category>:<act>
+  // and friends collapse to e.g. "config:guard".
+  const panel = context.panel ?? (() => {
+    const parts = String(interaction.customId ?? '').split(':');
+    if (parts[0] === 'cfg') return `config:${parts[3] ?? 'home'}`;
+    if (['setup', 'logs', 'help'].includes(parts[0])) return parts[0];
+    return null;
+  })();
   if (!mapped) {
     console.error('[error]', {
       errorId,
       guildId: context.guildId ?? interaction.guildId ?? null,
       userId: context.userId ?? interaction.user?.id ?? null,
-      action: context.action ?? 'interaction',
+      action,
+      panel,
       outcome: 'failed',
       error: error?.message ?? 'Unknown error',
+      code: error?.code ?? null,
+      status: error?.status ?? null,
+      // Discord's structured validation errors (which field/component
+      // was rejected) — the part that makes error IDs diagnosable.
+      rawErrors: error?.rawError?.errors
+        ? JSON.stringify(error.rawError.errors).slice(0, 2000) : null,
+      stack: error?.stack ?? null,
     });
   }
   if (interaction.guild) {
     const { logEvent } = await import('./logs.js').catch(() => ({}));
     logEvent?.(client, interaction.guild, 'errors', {
       title: mapped?.title ?? 'Error',
-      summary: `An error occurred in **${interaction.guild.name}** during **${context.action ?? 'interaction'}** for ${personLabel(interaction.member ?? interaction.user)}. Error ID **${errorId}**.`,
-      action: context.action ?? 'interaction',
+      summary: `An error occurred in **${interaction.guild.name}** during **${action}**${panel ? ` (panel **${panel}**)` : ''} for ${personLabel(interaction.member ?? interaction.user)}. Error ID **${errorId}**.`,
+      action,
       actor: interaction.member ?? interaction.user,
-      details: { errorId, code: error?.code ?? null, message: mapped?.message ?? error?.message ?? 'Unknown' },
+      details: { errorId, panel, code: error?.code ?? null, status: error?.status ?? null, message: mapped?.message ?? error?.message ?? 'Unknown', rawErrors: error?.rawError?.errors ? JSON.stringify(error.rawError.errors).slice(0, 1000) : null },
       alert: !mapped,
     });
   }
