@@ -107,6 +107,11 @@ const ICON_ENTRIES = [
   slashOnly('icon status', '/icon status', 'Show icon cycler status', '/icon status', 'whitelisted'),
 ];
 
+const ROLES_ENTRIES = [
+  e('roles deleted', '/roles deleted [page]', ',roles deleted [page]', 'List deleted roles saved in the cache', '/roles deleted', ',roles deleted', 'whitelisted'),
+  e('roles restore', '/roles restore <id|name>', ',roles restore <id|name>', 'Bring back a deleted role with its members', '/roles restore 3', ',roles restore 3', 'whitelisted'),
+];
+
 const ADMIN_ENTRIES = [
   slashOnly('config', '/config', 'Config panels for Tag, FG Roles, Voice, Guard, Icon, and Logs', '/config', 'whitelisted'),
   slashOnly('setup', '/setup', 'Guided setup wizard: log channel plus module toggles', '/setup', 'whitelisted'),
@@ -126,11 +131,12 @@ export const HELP_CATEGORIES = Object.freeze([
   { key: 'voice', title: 'Voice', summary: 'Rep and voice reward roles', entries: VOICE_ENTRIES },
   { key: 'guard', title: 'Guard', summary: 'Protect server settings and manage the whitelist', entries: GUARD_ENTRIES },
   { key: 'icon', title: 'Icon', summary: 'Cycle the server icon', entries: ICON_ENTRIES },
+  { key: 'roles', title: 'Roles', summary: 'Deleted-role cache: bring deleted roles back', entries: ROLES_ENTRIES },
   { key: 'admin', title: 'Admin', summary: 'Setup, config, health checks, logs, and backups', entries: ADMIN_ENTRIES },
 ]);
 
 const ALL_ENTRIES = HELP_CATEGORIES.flatMap((category) => category.entries);
-const CATEGORY_ALIASES = { rep: 'voice', roles: 'fg', 'server-tag': 'tag' };
+const CATEGORY_ALIASES = { rep: 'voice', 'server-tag': 'tag', deleted: 'roles' };
 // One-word topics that resolve to an FG entry (guard-style).
 const FG_SINGLE_WORDS = {
   view: 'fg view', create: 'fg create', color: 'fg color', colour: 'fg color',

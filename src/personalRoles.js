@@ -3,11 +3,11 @@ import {
   addPersonalAuth, addPersonalShare, clearFgMainsForOwner, clearPersonalAuth,
   clearPersonalShares, deletePersonalRole, getCooldown, getFgMain,
   getGuildSetting, getPersonalRole, getPersonalRoleByRoleId, getPersonalRoleConfig,
-  getTagMember, listAllPersonalRoles, listExpiredPersonalRoles,
+  getTagMember, listAllPersonalRoles,
   listPersonalAuth, listPersonalAuthForUser,
   listPersonalRoles, listPersonalShares, listPersonalSharesForUser,
   removePersonalAuth, removePersonalShare, setCooldown, setFgMain,
-  upsertPersonalRole, upsertPersonalRoleConfig,
+  updatePersonalShare, upsertPersonalRole, upsertPersonalRoleConfig,
 } from './database.js';
 import { DEFAULT_AVATAR_COLOR, getMemberAvatarDominantColor } from './avatarColor.js';
 import { BotError } from './errors.js';
@@ -21,11 +21,20 @@ import { streakSettings, tierForMember } from './streaks.js';
 import {
   computeCapabilities, hasEarnedVcPerm, qualifiesSync, vcPermQualifiesEnabled,
 } from './capabilities.js';
+import {
+  confirmedNotRepping, fgGraceMs, fgRetentionMs, formatGrace, reppingSettings,
+  sendFgDroppedDm, sendFgGraceWarningDm, sendFgSavedDm,
+} from './repping.js';
+import {
+  findAutoRestoreFgEntry, markIntentionalRoleDeletion, restoreDeletedRole,
+  snapshotDeletedRole,
+} from './deletedRoles.js';
 
 export { hasEarnedVcPerm, qualifiesSync, vcPermQualifiesEnabled };
 
 export const MAX_GUILD_ROLES = 250;
-export const PERSONAL_GRACE_MS = 3 * 60 * 60 * 1000; // matches Rep grace
+// Grace is a per-guild setting now (default 0 = instant revocation;
+// the old fixed 3 hours is opt-in via /config). See src/repping.js.
 
 export function personalConfig(guildId) {
   return getPersonalRoleConfig(guildId) ?? upsertPersonalRoleConfig(guildId, {});
@@ -314,12 +323,12 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
       role = await guild.roles.create({ ...opts, reason: `FG role for ${member.user.tag}` });
     }
     created = true;
-    settings = upsertPersonalRole(guild.id, member.id, { role_id: role.id, active: 1, remove_after: null });
+    settings = upsertPersonalRole(guild.id, member.id, { role_id: role.id, active: 1, remove_after: null, retained_until: null });
     await positionRole(guild, role, config);
   } else {
     const check = canManageRole(guild, role);
     if (!check.ok) throw new BotError('ROLE_HIERARCHY', check.reason);
-    settings = upsertPersonalRole(guild.id, member.id, { active: 1, remove_after: null });
+    settings = upsertPersonalRole(guild.id, member.id, { active: 1, remove_after: null, retained_until: null });
   }
   const hadRole = member.roles.cache.has(role.id);
   if (!hadRole) {
@@ -393,73 +402,410 @@ export async function resetPersonalRole(guild, member) {
 }
 
 async function stripRoleFromHolders(guild, settings, includeOwner = true) {
-  if (!settings?.role_id) return;
+  if (!settings?.role_id) return 0;
   const role = await guild.roles.fetch(settings.role_id).catch(() => null);
   const holders = [...(includeOwner ? [settings.user_id] : []), ...listPersonalShares(guild.id, settings.user_id).map((s) => s.user_id)];
+  let stripped = 0;
   for (const userId of holders) {
     const holder = await guild.members.fetch(userId).catch(() => null);
     if (holder && role && holder.roles.cache.has(role.id)) {
       markBotAction(guild.id, 'member-role', userId);
-      await holder.roles.remove(role, 'FG role no longer applies').catch(() => {});
+      const done = await holder.roles.remove(role, 'FG role no longer applies')
+        .then(() => true).catch(() => false);
+      if (done) stripped++;
     }
   }
+  return stripped;
 }
 
-// Tag dropped: keep role + shares for the same 3h grace as Rep, then strip.
-// Saved settings stay, so re-adopting restores everything.
-export function schedulePersonalRemoval(guildId, userId) {
-  const settings = getPersonalRole(guildId, userId);
-  if (!settings?.active) return;
-  // Still qualifies via earned VC perms: no grace/expiry.
-  if (hasEarnedVcPerm(guildId, userId)) return;
-  upsertPersonalRole(guildId, userId, { remove_after: Date.now() + PERSONAL_GRACE_MS, share_open: 0 });
+// --- Instant repping revocation (phase 7, bleed/greed-style) ---
+// A confirmed loss of BOTH qualifications (tag + earned VC perms)
+// starts the FG grace (default 3 hours, warning DM sent immediately);
+// only when grace expires is FG access dropped. The Discord role object,
+// config, share list, and auth list are RETAINED for fgRetentionDays
+// (default 30) so re-repping restores the role exactly as it was;
+// after retention the role is deleted and shares/auth are cleared.
+// fgGraceMinutes = 0 makes FG drop instantly instead.
+
+function ownerLabel(guild, userId) {
+  const member = guild.members.cache.get(userId);
+  return member ? personLabel(member) : `<@${userId}>`;
+}
+
+// Revoke one owner's FG role from everyone and retain it for restore.
+export async function revokeFgRole(guild, ownerId, {
+  reason = 'stopped repping', now = Date.now(),
+} = {}) {
+  const settings = getPersonalRole(guild.id, ownerId);
+  if (!settings?.active || settings.fg_exempt) return { revoked: false };
+  const retainedUntil = now + fgRetentionMs(guild.id);
+  const roleName = settings.name ?? null;
+  const holderIds = listPersonalShares(guild.id, ownerId).map((s) => s.user_id);
+  const stripped = await stripRoleFromHolders(guild, settings);
+  for (const share of listPersonalShares(guild.id, ownerId)) {
+    updatePersonalShare(guild.id, ownerId, share.user_id,
+      { remove_after: null, retained_until: retainedUntil });
+  }
+  upsertPersonalRole(guild.id, ownerId, {
+    active: 0, share_open: 0, remove_after: null, retained_until: retainedUntil,
+  });
+  logRole(guild, 'FG role revoked',
+    `${ownerLabel(guild, ownerId)} ${reason} in **${guild.name}**, so their FG role was removed from everyone (${stripped} holder${stripped === 1 ? '' : 's'}). `
+    + `Config and shares are kept for ${reppingSettings(guild.id).fgRetentionDays} days — repping again restores it.`);
+  const owner = await guild.members.fetch(ownerId).catch(() => null);
+  if (owner) await sendFgDroppedDm(guild.client ?? null, guild, owner, { roleName });
+  for (const holderId of holderIds) {
+    const holder = await guild.members.fetch(holderId).catch(() => null);
+    if (holder) {
+      await sendFgDroppedDm(guild.client ?? null, guild, holder,
+        { roleName, holder: true });
+    }
+  }
+  return { revoked: true, stripped, retainedUntil };
+}
+
+// Strip one holder's shared-FG assignments (share rows retained).
+export async function revokeSharedFgAccess(guild, member, {
+  reason = 'stopped repping', now = Date.now(),
+} = {}) {
+  let stripped = 0;
+  const retainedUntil = now + fgRetentionMs(guild.id);
+  for (const share of listPersonalSharesForUser(guild.id, member.id)) {
+    if (share.owner_id === member.id) continue;
+    const owner = getPersonalRole(guild.id, share.owner_id);
+    if (!owner?.active || !owner.role_id) continue;
+    const role = await guild.roles.fetch(owner.role_id).catch(() => null);
+    if (role && member.roles.cache.has(role.id)) {
+      markBotAction(guild.id, 'member-role', member.id);
+      const done = await member.roles.remove(role, 'Shared FG role no longer applies')
+        .then(() => true).catch(() => false);
+      if (done) stripped++;
+    }
+    updatePersonalShare(guild.id, share.owner_id, member.id,
+      { remove_after: null, retained_until: retainedUntil });
+  }
+  if (stripped) {
+    await sendFgDroppedDm(guild.client ?? null, guild, member, { holder: true });
+    logRole(guild, 'Shared FG access revoked',
+      `${personLabel(member)} ${reason} in **${guild.name}**, so ${stripped} shared FG role${stripped === 1 ? ' was' : 's were'} removed. `
+      + `Shares are kept for ${reppingSettings(guild.id).fgRetentionDays} days — repping again restores them.`);
+  }
+  return { stripped };
+}
+
+// Central qualification-loss handler. Callers pass tagDropped/vanityDropped
+// for the just-confirmed event (the DB tag state may not be updated yet);
+// sweeps rely on the stored confirmed state. Unknown data never reaches
+// here as a drop, and a member who still qualifies (tag or VC perms)
+// keeps everything.
+export async function handleFgQualificationLoss(guild, member, {
+  tagDropped = false, reason = 'stopped repping', now = Date.now(),
+} = {}) {
+  const vcPerm = hasEarnedVcPerm(guild.id, member.id, member);
+  const repping = !tagDropped && !confirmedNotRepping(guild.id, member.id)
+    && getTagMember(guild.id, member.id)?.wearing_state === 'wearing';
+  if (repping || vcPerm) return { revoked: false, qualified: true };
+  // Only a CONFIRMED drop counts: the event itself, or stored
+  // removed/other-guild state. Unknown/no-row never revokes.
+  if (!tagDropped && !confirmedNotRepping(guild.id, member.id)) {
+    // Vanity/top10 loss with unknown tag state: the member may still be
+    // repping (unknown never un-wears), so do not revoke FG access.
+    return { revoked: false, qualified: false, unknown: true };
+  }
+  const own = getPersonalRole(guild.id, member.id);
+  const grace = fgGraceMs(guild.id);
+  if (grace > 0) {
+    const deadline = now + grace;
+    let scheduled = false;
+    const warned = new Set();
+    const warn = async (target, holder) => {
+      if (!target || warned.has(`${target.id}:${holder}`)) return;
+      warned.add(`${target.id}:${holder}`);
+      await sendFgGraceWarningDm(guild.client ?? null, guild, target, {
+        deadline, roleName: own?.name ?? null, holder,
+      });
+    };
+    if (own?.active && !own.fg_exempt && !own.remove_after) {
+      upsertPersonalRole(guild.id, member.id,
+        { remove_after: deadline, share_open: 0 });
+      scheduled = true;
+      await warn(member, false);
+      // Holders lose the role too when grace expires: warn them now.
+      for (const share of listPersonalShares(guild.id, member.id)) {
+        updatePersonalShare(guild.id, member.id, share.user_id,
+          { remove_after: deadline });
+        const holder = await guild.members.fetch(share.user_id).catch(() => null);
+        await warn(holder, true);
+      }
+    }
+    for (const share of listPersonalSharesForUser(guild.id, member.id)) {
+      if (share.owner_id === member.id || share.remove_after || share.retained_until) continue;
+      const owner = getPersonalRole(guild.id, share.owner_id);
+      if (!owner?.active) continue;
+      updatePersonalShare(guild.id, share.owner_id, member.id,
+        { remove_after: deadline });
+      scheduled = true;
+      await warn(member, true);
+    }
+    if (scheduled) {
+      logRole(guild, 'FG role expiring',
+        `${personLabel(member)} ${reason} in **${guild.name}**. Their FG role drops in ${formatGrace(reppingSettings(guild.id).fgGraceMinutes)} unless they rep again or re-qualify via VC perms. Warning DM sent.`);
+    }
+    return {
+      revoked: false, scheduled, deadline,
+      fgGraceMinutes: reppingSettings(guild.id).fgGraceMinutes,
+    };
+  }
+  const ownerResult = own?.active && !own.fg_exempt
+    ? await revokeFgRole(guild, member.id, { reason, now })
+    : { revoked: false };
+  const holderResult = await revokeSharedFgAccess(guild, member, { reason, now });
+  return { revoked: ownerResult.revoked || holderResult.stripped > 0, ...ownerResult, ...holderResult };
+}
+
+// Back-compat name: schedule (grace) or instantly revoke (default).
+export async function schedulePersonalRemoval(guild, member, options = {}) {
+  if (typeof guild === 'string') return { revoked: false }; // old signature guard
+  return handleFgQualificationLoss(guild, member, { tagDropped: true, ...options });
 }
 
 export async function restorePersonalRole(guild, member) {
   const settings = getPersonalRole(guild.id, member.id);
-  if (!settings || !personalConfig(guild.id).enabled) return null;
+  if (!personalConfig(guild.id).enabled) return null;
+  if (!settings || (!settings.active && !settings.remove_after
+    && !(settings.retained_until && settings.retained_until > Date.now()))) {
+    // Deleted-role cache auto-restore (never for intentional deletes).
+    const { eligible } = await memberEligibility(guild, member);
+    if (!eligible) return null;
+    const entry = findAutoRestoreFgEntry(guild.id, member.id);
+    if (!entry) return null;
+    const { role } = await restoreDeletedRole(guild, entry, { auto: true });
+    // Holders only keep access if they still qualify themselves.
+    for (const share of listPersonalShares(guild.id, member.id)) {
+      const holder = await guild.members.fetch(share.user_id).catch(() => null);
+      if (holder && !qualifiesSync(guild.id, share.user_id, holder)
+        && holder.roles.cache.has(role.id)) {
+        markBotAction(guild.id, 'member-role', holder.id);
+        await holder.roles.remove(role, 'Shared FG role holder not repping').catch(() => {});
+        updatePersonalShare(guild.id, member.id, share.user_id, {
+          retained_until: Date.now() + fgRetentionMs(guild.id),
+        });
+      }
+    }
+    logRole(guild, 'FG role auto-restored',
+      `${personLabel(member)} is repping again in **${guild.name}**, so their deleted FG role <@&${role.id}> was brought back from the cache with its shares.`);
+    return role;
+  }
+  // Only restore roles that are active, in grace, or retained after a
+  // revocation — never resurrect one deleted/left behind manually.
+  if (!settings.active && !settings.remove_after
+    && !(settings.retained_until && settings.retained_until > Date.now())) return null;
   const { eligible } = await memberEligibility(guild, member);
   if (!eligible) return null;
-  const { role } = await ensurePersonalRole(guild, member, { remove_after: null });
+  const wasRetained = Boolean(settings.retained_until) || !settings.active;
+  const wasInGrace = Boolean(settings.remove_after);
+  const { role } = await ensurePersonalRole(guild, member,
+    { remove_after: null, retained_until: null });
+  let restoredHolders = 0;
   for (const share of listPersonalShares(guild.id, member.id)) {
     const holder = await guild.members.fetch(share.user_id).catch(() => null);
-    if (holder && !holder.roles.cache.has(role.id)) {
-      markBotAction(guild.id, 'member-role', holder.id);
-      await holder.roles.add(role, 'Shared FG role restored').catch(() => {});
+    if (!holder) continue;
+    // Holders only come back if they still qualify themselves.
+    if (!qualifiesSync(guild.id, share.user_id, holder)) continue;
+    if (share.remove_after) {
+      await sendFgSavedDm(guild.client ?? null, guild, holder,
+        { roleName: settings.name ?? null, holder: true });
     }
+    updatePersonalShare(guild.id, member.id, share.user_id,
+      { remove_after: null, retained_until: null });
+    if (!holder.roles.cache.has(role.id)) {
+      markBotAction(guild.id, 'member-role', holder.id);
+      const done = await holder.roles.add(role, 'Shared FG role restored')
+        .then(() => true).catch(() => false);
+      if (done) restoredHolders++;
+    }
+  }
+  if (listPersonalShares(guild.id, member.id).length) {
+    upsertPersonalRole(guild.id, member.id, { share_open: 1 });
+  }
+  if (wasInGrace) {
+    await sendFgSavedDm(guild.client ?? null, guild, member,
+      { roleName: settings.name ?? null });
+    logRole(guild, 'FG role saved',
+      `${personLabel(member)} repped again in **${guild.name}** before the FG grace deadline, so their FG role <@&${role.id}> stays.`);
+  }
+  if (wasRetained) {
+    logRole(guild, 'FG role restored',
+      `${personLabel(member)} is repping again in **${guild.name}**, so their FG role <@&${role.id}> was restored`
+      + `${restoredHolders ? ` for them and ${restoredHolders} holder${restoredHolders === 1 ? '' : 's'}` : ''}.`);
   }
   return role;
 }
 
+// Restore shared FG roles a member holds (after they re-qualify).
+export async function restoreSharedFgRoles(guild, member) {
+  if (!qualifiesSync(guild.id, member.id, member)) return { restored: 0 };
+  let restored = 0;
+  for (const share of listPersonalSharesForUser(guild.id, member.id)) {
+    if (share.owner_id === member.id) continue;
+    const owner = getPersonalRole(guild.id, share.owner_id);
+    if (!owner?.active || !owner.role_id) continue;
+    const role = await guild.roles.fetch(owner.role_id).catch(() => null);
+    if (!role) continue;
+    if (share.remove_after) {
+      await sendFgSavedDm(guild.client ?? null, guild, member,
+        { roleName: owner.name ?? null, holder: true });
+    }
+    updatePersonalShare(guild.id, share.owner_id, member.id,
+      { remove_after: null, retained_until: null });
+    if (!member.roles.cache.has(role.id)) {
+      markBotAction(guild.id, 'member-role', member.id);
+      const done = await member.roles.add(role, 'Shared FG role restored')
+        .then(() => true).catch(() => false);
+      if (done) restored++;
+    }
+  }
+  if (restored) {
+    logRole(guild, 'Shared FG access restored',
+      `${personLabel(member)} is repping again in **${guild.name}**, so ${restored} shared FG role${restored === 1 ? ' was' : 's were'} restored.`);
+  }
+  return { restored };
+}
+
+async function cleanupRetainedFgRole(guild, settings, now) {
+  // Retention over: delete the Discord role, clear shares/auth/mains,
+  // and drop the row. Only the tracked FG role is ever deleted.
+  if (settings.role_id) {
+    const role = await guild.roles.fetch(settings.role_id).catch(() => null);
+    if (role) {
+      if (!canManageRole(guild, role).ok) return false; // retry next sweep
+      // Through the deleted-role cache: re-repping can auto-restore it.
+      await snapshotDeletedRole(guild, role, { source: 'fg-retention' }).catch(() => null);
+      markBotAction(guild.id, 'role-delete', role.id);
+      const deleted = await role.delete('FG role retention expired (owner stopped repping)')
+        .then(() => true).catch(() => false);
+      if (!deleted) return false;
+    }
+  }
+  clearFgMainsForOwner(guild.id, settings.user_id);
+  deletePersonalRole(guild.id, settings.user_id); // clears shares + auth
+  logRole(guild, 'FG role cleaned up',
+    `${ownerLabel(guild, settings.user_id)}'s retained FG role in **${guild.name}** was deleted after the ${reppingSettings(guild.id).fgRetentionDays}-day retention window.`);
+  void now;
+  return true;
+}
+
 export async function expirePersonalRoles(client, now = Date.now()) {
-  // Qualification sweep: owners who lost BOTH tag and VC perms enter
-  // the 3-hour grace; re-qualifying cancels it.
+  // Qualification sweep (missed-event backstop): confirmed-unqualified
+  // owners/holders are revoked instantly (default) or enter the opt-in
+  // grace; re-qualifying cancels grace. Unknown tag data never revokes.
   for (const row of listAllPersonalRoles()) {
-    if (!row.active || row.fg_exempt || !client.guilds.cache.has(row.guild_id)) continue;
+    if (!client.guilds.cache.has(row.guild_id)) continue;
     const guild = client.guilds.cache.get(row.guild_id);
+    if (!row.active) {
+      if (row.retained_until && row.retained_until <= now && !row.fg_exempt) {
+        await cleanupRetainedFgRole(guild, row, now).catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: row.user_id, action: 'retention-cleanup', outcome: 'failed', error: error.message });
+        });
+      }
+      continue;
+    }
+    if (row.fg_exempt) continue;
     const member = guild.members.cache.get(row.user_id) ?? null;
     if (qualifiesSync(row.guild_id, row.user_id, member)) {
       if (row.remove_after) {
         upsertPersonalRole(row.guild_id, row.user_id, { remove_after: null });
+        const owner = member ?? await guild.members.fetch(row.user_id).catch(() => null);
+        if (owner) {
+          await sendFgSavedDm(guild.client ?? null, guild, owner,
+            { roleName: row.name ?? null });
+        }
+        logRole(guild, 'FG role saved',
+          `${ownerLabel(guild, row.user_id)} re-qualified in **${guild.name}** before the FG grace deadline, so their FG role stays.`);
       }
+      continue;
+    }
+    if (!confirmedNotRepping(row.guild_id, row.user_id)) continue; // unknown: wait
+    const grace = fgGraceMs(row.guild_id);
+    if (row.remove_after && row.remove_after <= now) {
+      await revokeFgRole(guild, row.user_id,
+        { reason: 'stopped repping and the grace period expired', now })
+        .catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: row.user_id, action: 'expire', outcome: 'failed', error: error.message });
+        });
+    } else if (!row.remove_after && grace <= 0) {
+      await revokeFgRole(guild, row.user_id, { reason: 'stopped repping', now })
+        .catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: row.user_id, action: 'revoke-sweep', outcome: 'failed', error: error.message });
+        });
     } else if (!row.remove_after) {
-      upsertPersonalRole(row.guild_id, row.user_id, {
-        remove_after: now + PERSONAL_GRACE_MS, share_open: 0,
-      });
+      const deadline = now + grace;
+      upsertPersonalRole(row.guild_id, row.user_id,
+        { remove_after: deadline, share_open: 0 });
+      const owner = member ?? await guild.members.fetch(row.user_id).catch(() => null);
+      if (owner) {
+        await sendFgGraceWarningDm(guild.client ?? null, guild, owner,
+          { deadline, roleName: row.name ?? null });
+      }
+      for (const share of listPersonalShares(guild.id, row.user_id)) {
+        updatePersonalShare(guild.id, row.user_id, share.user_id,
+          { remove_after: deadline });
+        const holder = await guild.members.fetch(share.user_id).catch(() => null);
+        if (holder) {
+          await sendFgGraceWarningDm(guild.client ?? null, guild, holder,
+            { deadline, roleName: row.name ?? null, holder: true });
+        }
+      }
+      logRole(guild, 'FG role expiring',
+        `${ownerLabel(guild, row.user_id)} stopped repping in **${guild.name}**. Their FG role drops in ${formatGrace(reppingSettings(guild.id).fgGraceMinutes)} unless they rep again or re-qualify via VC perms. Warning DM sent.`);
     }
   }
-  for (const settings of listExpiredPersonalRoles(now)) {
-    const guild = client.guilds.cache.get(settings.guild_id);
-    if (!guild) continue;
-    try {
-      await stripRoleFromHolders(guild, settings);
-      clearPersonalShares(guild.id, settings.user_id);
-      upsertPersonalRole(guild.id, settings.user_id, { active: 0, remove_after: null, share_open: 0 });
-      const owner = guild.members.cache.get(settings.user_id);
-      logRole(guild, 'FG role expired',
-        `${owner ? personLabel(owner) : `<@${settings.user_id}>`} lost their FG role in **${guild.name}** after the 3-hour grace.`);
-    } catch (error) {
-      console.error('[personal-role]', { guildId: guild.id, userId: settings.user_id, action: 'expire', outcome: 'failed', error: error.message });
+  // Holder shares: grace expiry strips + retains; retention expiry
+  // deletes the share row. Confirmed-unqualified holders with no grace
+  // are stripped by the same sweep.
+  for (const row of listAllPersonalRoles()) {
+    if (!row.active || !client.guilds.cache.has(row.guild_id)) continue;
+    const guild = client.guilds.cache.get(row.guild_id);
+    for (const share of listPersonalShares(guild.id, row.user_id)) {
+      if (share.user_id === row.user_id) continue;
+      if (share.retained_until && share.retained_until <= now) {
+        removePersonalShare(guild.id, row.user_id, share.user_id);
+        continue;
+      }
+      if (share.retained_until) continue; // already stripped
+      const holder = guild.members.cache.get(share.user_id) ?? null;
+      if (qualifiesSync(guild.id, share.user_id, holder)) {
+        // Only cancel holder grace if the owner is not still in grace
+        // (owner expiry strips everyone regardless of holder status).
+        if (share.remove_after && !row.remove_after) {
+          updatePersonalShare(guild.id, row.user_id, share.user_id, { remove_after: null });
+          if (holder) {
+            await sendFgSavedDm(guild.client ?? null, guild, holder,
+              { roleName: row.name ?? null, holder: true });
+          }
+        }
+        continue;
+      }
+      if (!confirmedNotRepping(guild.id, share.user_id)) continue;
+      const grace = fgGraceMs(guild.id);
+      if ((share.remove_after && share.remove_after <= now)
+        || (!share.remove_after && grace <= 0)) {
+        if (holder) {
+          await revokeSharedFgAccess(guild, holder, { now }).catch(() => {});
+        } else {
+          updatePersonalShare(guild.id, row.user_id, share.user_id, {
+            remove_after: null, retained_until: now + fgRetentionMs(guild.id),
+          });
+        }
+      } else if (!share.remove_after) {
+        const deadline = now + grace;
+        updatePersonalShare(guild.id, row.user_id, share.user_id,
+          { remove_after: deadline });
+        if (holder) {
+          await sendFgGraceWarningDm(guild.client ?? null, guild, holder,
+            { deadline, roleName: row.name ?? null, holder: true });
+        }
+      }
     }
   }
 }
@@ -471,6 +817,7 @@ export async function deleteOwnPersonalRole(guild, member) {
   if (settings.role_id) {
     const role = await guild.roles.fetch(settings.role_id).catch(() => null);
     if (role && canManageRole(guild, role).ok) {
+      markIntentionalRoleDeletion(guild.id, role.id);
       markBotAction(guild.id, 'role-delete', role.id);
       await role.delete('Owner deleted their FG role').catch(() => {});
     }
@@ -611,7 +958,7 @@ export async function handlePersonalRoleDeleted(guild, roleId) {
   clearPersonalShares(guild.id, settings.user_id);
   clearPersonalAuth(guild.id, settings.user_id);
   clearFgMainsForOwner(guild.id, settings.user_id);
-  upsertPersonalRole(guild.id, settings.user_id, { role_id: null, active: 0, share_open: 0, remove_after: null });
+  upsertPersonalRole(guild.id, settings.user_id, { role_id: null, active: 0, share_open: 0, remove_after: null, retained_until: null });
   return true;
 }
 
@@ -620,7 +967,7 @@ export async function handleOwnerLeft(guild, userId) {
   if (!settings) return;
   await stripRoleFromHolders(guild, settings);
   clearPersonalShares(guild.id, userId);
-  upsertPersonalRole(guild.id, userId, { active: 0, share_open: 0, remove_after: null });
+  upsertPersonalRole(guild.id, userId, { active: 0, share_open: 0, remove_after: null, retained_until: null });
   logRole(guild, 'FG role deactivated',
     `<@${userId}> left **${guild.name}**, so their FG role was deactivated and unshared.`);
 }
@@ -768,7 +1115,7 @@ export async function createFgRoleFor(guild, actor, target, name) {
   }
   const patch = {};
   if (name) patch.name = name;
-  // Admin override for a non-qualifier: exempt from grace expiry.
+  // Admin override for a non-qualifier: exempt from repping revocation.
   if (!forSelf && isFgAdmin(guild, actor) && !qualifiesSync(guild.id, target.id, target)) {
     patch.fg_exempt = 1;
   }
@@ -804,7 +1151,7 @@ export async function addExistingFgRole(guild, actor, role, target) {
     await target.roles.add(role, `FG role added by ${actor.id} for ${target.id}`);
   }
   const settings = upsertPersonalRole(guild.id, target.id, {
-    role_id: role.id, name: role.name, active: 1, remove_after: null,
+    role_id: role.id, name: role.name, active: 1, remove_after: null, retained_until: null,
     fg_exempt: qualifiesSync(guild.id, target.id, target) ? 0 : 1,
     color: role.hexColor && role.hexColor !== '#000000' ? role.hexColor : existing?.color ?? null,
   });
@@ -868,6 +1215,10 @@ export function prepareShareOffer(guild, sharer, recipient) {
     throw new BotError('NOT_FOUND', "You don't have an FG role to share yet — wear the server tag and run ,fg create.");
   }
   assertCanShareFg(guild, sharer, ownerId);
+  if (!isFgAdmin(guild, sharer) && !qualifiesSync(guild.id, sharer.id, sharer)) {
+    throw new BotError('NOT_ELIGIBLE',
+      'You are not repping right now, so you cannot share FG roles. ' + FG_QUALIFY_MESSAGE);
+  }
   if (recipient.id === ownerId) throw new BotError('BAD_INPUT', 'That is their own FG role — they already have it.');
   const settings = getPersonalRole(guild.id, ownerId);
   if (!settings?.role_id || !settings.active) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');

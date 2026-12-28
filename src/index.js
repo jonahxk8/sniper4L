@@ -8,7 +8,9 @@ import { startHealthServer } from './health.js';
 import { acknowledgeError } from './errors.js';
 import { getGuardConfig, getTagConfig, flushDatabase } from './database.js';
 import { colors, makeEmbed } from './ui.js';
-import { reconcileGuild, reconcileGuildMember } from './tagReconcile.js';
+import {
+  reconcileGuild, reconcileGuildMember, reconcileKnownReppers, reconcileTagFromPresence,
+} from './tagReconcile.js';
 import {
   handleChannelCreate, handleChannelDelete, handleChannelUpdate, handleEmojiCreate,
   handleEmojiDelete, handleEmojiUpdate, handleGuildUpdate, handleRoleCreate, handleRoleDelete,
@@ -28,6 +30,7 @@ import { flushPendingLogsAndDms, logEvent, logSettings } from './logs.js';
 import { personLabel } from './bleed.js';
 import { compactTracking, handleFgMessage, handleFgMessageDelete, startFgServices } from './fgActivity.js';
 import { backfillTagEvents } from './streaks.js';
+import { snapshotDeletedRole } from './deletedRoles.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -185,6 +188,22 @@ client.on(Events.GuildMemberUpdate, async (_oldMember, newMember) => {
   }
 });
 
+// Primary-guild (Server Tag) changes surface as user updates too.
+client.on(Events.UserUpdate, async (_oldUser, newUser) => {
+  for (const guild of client.guilds.cache.values()) {
+    const member = guild.members.cache.get(newUser.id);
+    if (!member || member.user?.bot) continue;
+    try {
+      await reconcileGuildMember(client, guild, member);
+    } catch (error) {
+      console.error('[tag-event]', {
+        guildId: guild.id, userId: newUser.id,
+        action: 'userUpdate', outcome: 'failed', error: error.message,
+      });
+    }
+  }
+});
+
 client.on(Events.GuildUpdate, async (oldGuild, newGuild) => {
   try {
     await handleGuildUpdate(client, oldGuild, newGuild);
@@ -224,6 +243,7 @@ client.on(Events.ChannelUpdate, async (oldChannel, newChannel) => {
 client.on(Events.PresenceUpdate, async (_oldPresence, newPresence) => {
   try {
     await reconcileVanityPresence(client, newPresence);
+    await reconcileTagFromPresence(client, newPresence);
   } catch (error) {
     console.error('[vanity-reward]', {
       guildId: newPresence.guild?.id ?? null,
@@ -281,6 +301,10 @@ const guardEvent = (label, handler) => async (...args) => {
 client.on(Events.GuildRoleCreate, guardEvent('role-create', handleRoleCreate));
 client.on(Events.GuildRoleDelete, async (role) => {
   try {
+    // Cache first (FG shares/auth still intact), then FG/guard handling.
+    await snapshotDeletedRole(role.guild, role).catch((error) => {
+      console.error('[deleted-roles]', { guildId: role.guild.id, roleId: role.id, action: 'snapshot', outcome: 'failed', error: error.message });
+    });
     const wasPersonal = await handlePersonalRoleDeleted(role.guild, role.id);
     if (!wasPersonal) await handleRoleDelete(client, role);
   } catch (error) {
@@ -300,6 +324,17 @@ client.on(Events.GuildMemberRemove, async (member) => {
     console.error('[personal-role]', { guildId: member.guild.id, userId: member.id, action: 'member-remove', error: error.message });
   }
 });
+
+// Fast repping sweep: known reppers/role holders every 90s so missed
+// events still revoke quickly (full sweep below is the backstop).
+const reppingSweepTimer = setInterval(() => {
+  for (const guild of client.guilds.cache.values()) {
+    reconcileKnownReppers(client, guild).catch((error) => {
+      console.error('[repping-sweep]', { guildId: guild.id, action: 'sweep', outcome: 'failed', error: error.message });
+    });
+  }
+}, 90 * 1000);
+reppingSweepTimer.unref();
 
 const reconciliationTimer = setInterval(() => {
   for (const guild of client.guilds.cache.values()) {

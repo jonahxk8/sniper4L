@@ -249,7 +249,7 @@ test('syntax-form isolation: slash help vs prefix help', () => {
   assert.equal(resolveHelpTopic('fg board emotes', whitelisted, 'prefix').kind, 'error');
   assert.equal(resolveHelpTopic('fg repair', whitelisted, 'prefix').kind, 'error');
   const prefixMain = resolveHelpTopic(null, whitelisted, 'prefix').page;
-  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG']);
+  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG', 'Roles']);
   const prefixCreate = resolveHelpTopic('fg create', PERSONAS.tagWearer, 'prefix').page;
   assert.ok(prefixCreate.fields[0].value.includes(',fg create'));
   assert.ok(!prefixCreate.fields[0].value.includes('/fg'));
@@ -276,7 +276,7 @@ test('catalogue covers every real command exactly once', () => {
     'icon start', 'icon stop', 'icon next', 'icon status',
     'config', 'setup', 'doctor', 'logs view',
     'backup create', 'backup list', 'backup restore', 'backup export',
-    'backup import', 'help',
+    'backup import', 'help', 'roles deleted', 'roles restore',
   ];
   assert.deepEqual([...keys].sort(), [...expected].sort());
   for (const category of HELP_CATEGORIES) {

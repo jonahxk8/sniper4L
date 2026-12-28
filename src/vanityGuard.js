@@ -7,6 +7,7 @@ import {
 import { BotError } from './errors.js';
 import { logEvent, queueBleedDm } from './logs.js';
 import { isBotAction, markBotAction } from './botActions.js';
+import { markRestoredByGuard } from './deletedRoles.js';
 
 const OWNER_ID = process.env.OWNER_ID;
 const GUARD_LOCKS = new Set();
@@ -1668,6 +1669,8 @@ export function handleRoleDelete(client, role) {
         mentionable: saved.mentionable, permissions: BigInt(saved.permissions),
         reason: 'Guard restoring a deleted role',
       }));
+      // Deleted-role cache: guard already brought it back; no duplicate restore.
+      markRestoredByGuard(role.guild.id, saved.id, created.id);
       snap.roleMap = { ...snap.roleMap, [saved.id]: created.id };
       snap.roles = snap.roles.map((r) => (r.id === saved.id ? { ...saved, id: created.id } : r));
       saveSnapshot(role.guild.id, snap);

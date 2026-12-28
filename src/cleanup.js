@@ -1,7 +1,8 @@
 import {
-  getPersonalRole, listAllPersonalShares, listPersonalRoles,
+  clearPersonalAuth, getPersonalRole, listAllPersonalShares, listPersonalRoles,
   removePersonalShare, upsertPersonalRole,
 } from './database.js';
+import { snapshotDeletedRole } from './deletedRoles.js';
 import { logEvent, pruneOldBotLogs } from './logs.js';
 import { canManageRole } from './permissions.js';
 import { markBotAction } from './botActions.js';
@@ -20,9 +21,15 @@ export function cleanupEligibility(row, { ownerInGuild = null, roleExists = null
   const reasons = [];
   if (!row) return { eligible: false, action: null, reasons };
   const pastGrace = Boolean(row.remove_after && row.remove_after <= now);
-  if (row.role_id && roleExists === false) reasons.push('role-deleted');
+  const retentionExpired = Boolean(row.retained_until && row.retained_until <= now);
+  const retained = Boolean(row.retained_until && row.retained_until > now);
+  if (row.role_id && roleExists === false && !retained) reasons.push('role-deleted');
   if (ownerInGuild === false && (row.role_id || row.active)) reasons.push('owner-left');
-  if (pastGrace && (row.active || row.role_id)) reasons.push('grace-expired');
+  // Grace-expired FG roles are revoked + retained by the repping sweep,
+  // not deleted here; only retention expiry deletes the role object
+  // (through the deleted-role cache, so re-repping can bring it back).
+  if (retentionExpired && row.role_id) reasons.push('retention-expired');
+  void pastGrace;
   if (!reasons.length) return { eligible: false, action: null, reasons };
   // A role that still exists in Discord is deleted for owner-left /
   // grace-expired orphans; a role already gone only needs its row cleaned.
@@ -90,6 +97,7 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
           await member.roles.remove(role, 'Orphan FG role cleanup').catch(() => {});
         }
       }
+      await snapshotDeletedRole(guild, role, { source: 'fg-cleanup' }).catch(() => null);
       markBotAction(guild.id, 'role-delete', role.id);
       const deleted = await role.delete('Orphan FG role cleanup')
         .then(() => true).catch(() => false);
@@ -100,8 +108,9 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
     for (const share of listAllPersonalShares(guild.id).filter((s) => s.owner_id === row.user_id)) {
       dropShare(share.owner_id, share.user_id);
     }
+    clearPersonalAuth(guild.id, row.user_id);
     upsertPersonalRole(guild.id, row.user_id, {
-      role_id: null, active: 0, share_open: 0, remove_after: null,
+      role_id: null, active: 0, share_open: 0, remove_after: null, retained_until: null,
     });
     counts.rowsCleaned++;
   }
@@ -109,6 +118,7 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
   // Stale share rows: holder left, owner row gone, or tracked role gone.
   for (const share of listAllPersonalShares(guild.id)) {
     const owner = getPersonalRole(guild.id, share.owner_id);
+    if (share.retained_until && share.retained_until > now) continue;
     if (!owner || !owner.role_id) { dropShare(share.owner_id, share.user_id); continue; }
     const { exists } = await fetchRoleState(guild, owner.role_id);
     if (exists === false) { dropShare(share.owner_id, share.user_id); continue; }

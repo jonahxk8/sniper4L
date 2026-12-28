@@ -114,7 +114,7 @@ export function fgViewOptions(guild, member, settings, role) {
   return {
     title: 'Your FG role',
     summary: settings?.role_id
-      ? `${personLabel(member)}'s FG role in **${guild.name}**. Customize it any time. It is removed (after a 3-hour grace) if you drop the server tag, and restored if you re-adopt it.`
+      ? `${personLabel(member)}'s FG role in **${guild.name}**. Customize it any time. If you stop repping, Rep roles come off instantly and your FG role drops after a 3-hour grace (you get a warning DM) unless you rep again.`
       : `${personLabel(member)} does not have an FG role in **${guild.name}** yet. Wear the server tag, then run ,fg create.`,
     fields: settings?.role_id ? [
       { name: 'Owner', value: personLabel(member), inline: true },

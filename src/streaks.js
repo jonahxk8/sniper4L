@@ -9,6 +9,7 @@ import { logEvent, sendBleedDm } from './logs.js';
 import { renderTemplate } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { markBotAction } from './botActions.js';
+import { formatGrace, reppingSettings } from './repping.js';
 
 // Rep streaks, tiers, milestones, leaderboard, welcome-back DM (phase 2).
 // Data lives on guild_tag_member: wearing_since (current session start),
@@ -374,11 +375,15 @@ export function startStreakService(client, { intervalMs = 60 * 60 * 1000 } = {})
   return streakTimer;
 }
 
-// --- Welcome-back DM ---
-// Once per drop (welcome_dm_drop_at guard), bleed style, DM-closed silent.
-export async function sendWelcomeBackDm(client, guild, member, { tag = null, now = Date.now(), dropAt = null } = {}) {
+// --- Revoke / welcome-back DM ---
+// Once per drop (welcome_dm_drop_at guard), bleed style, DM-closed
+// silent. Wording follows the repping system: instant revocation by
+// default, or the opt-in grace period. Toggle: repping revokeDmEnabled
+// (legacy streaks welcomeDmEnabled is honored as the fallback).
+export async function sendWelcomeBackDm(client, guild, member, { tag = null, now = Date.now(), dropAt = null, fgDeadline = null } = {}) {
   const settings = streakSettings(guild.id);
-  if (!settings.welcomeDmEnabled || !member) return false;
+  const repping = reppingSettings(guild.id);
+  if (!repping.revokeDmEnabled || !member) return false;
   ensureTagRow(guild.id, member.id, now);
   const row = getTagMember(guild.id, member.id);
   const dropKey = dropAt ?? row?.last_drop_at ?? now;
@@ -394,15 +399,20 @@ export async function sendWelcomeBackDm(client, guild, member, { tag = null, now
       tag: tag ?? '',
     }).trim()
     : '';
+  const grace = repping.fgGraceMinutes;
+  const fgNote = fgDeadline
+    ? ` Your FG role drops in **${formatGrace(grace)}** (<t:${Math.floor(fgDeadline / 1000)}:R>) unless you rep again or re-qualify via VC perms.`
+    : '';
   const summary = custom
-    || `${personLabel(member)} dropped the **${guild.name}** tag. Your FG role and Rep role expire in **3 hours** — re-add the ${tag ? `**${tag}** ` : ''}tag to keep them.`;
+    || `${personLabel(member)} dropped the **${guild.name}** tag. Your Rep role was removed instantly — re-add the ${tag ? `**${tag}** ` : ''}tag to get it back.${fgNote}`;
   return sendBleedDm(client, member.user ?? member, guild, {
-    title: 'Your rep role is expiring',
+    title: 'Your rep roles were removed',
     alert: true,
     summary,
     fields: [
       { name: 'Server', value: `**${guild.name}**`, inline: true },
-      { name: 'Expires in', value: '3 hours', inline: true },
+      { name: 'Rep role', value: 'Removed instantly', inline: true },
+      ...(fgDeadline ? [{ name: 'FG role drops', value: `<t:${Math.floor(fgDeadline / 1000)}:R>`, inline: true }] : []),
       ...(tag ? [{ name: 'Tag', value: tag, inline: true }] : []),
     ],
   });

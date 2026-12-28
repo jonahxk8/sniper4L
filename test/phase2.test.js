@@ -147,10 +147,21 @@ test('cleanup eligibility never touches untracked/active roles', async () => {
     { role_id: 'r', active: 1, remove_after: null },
     { ownerInGuild: true, roleExists: true, now },
   ).eligible, false);
+  // Grace-expired FG roles are revoked + retained by the repping
+  // sweep, not deleted by orphan cleanup.
   assert.equal(cleanupEligibility(
     { role_id: 'r', active: 1, remove_after: now - 1000 },
     { ownerInGuild: true, roleExists: true, now },
+  ).eligible, false);
+  // Retention expiry is what deletes the retained role object.
+  assert.equal(cleanupEligibility(
+    { role_id: 'r', active: 0, remove_after: null, retained_until: now - 1000 },
+    { ownerInGuild: true, roleExists: true, now },
   ).eligible, true);
+  assert.equal(cleanupEligibility(
+    { role_id: 'r', active: 0, remove_after: null, retained_until: now + 1000 },
+    { ownerInGuild: true, roleExists: true, now },
+  ).eligible, false);
   assert.equal(cleanupEligibility(
     { role_id: 'r', active: 1, remove_after: null },
     { ownerInGuild: false, roleExists: true, now },

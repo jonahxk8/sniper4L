@@ -17,8 +17,11 @@ import { sendRepThanks } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
+import { sendRevokeDm } from './repping.js';
+import {
+  handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
+} from './personalRoles.js';
 
-const THREE_HOURS = 3 * 60 * 60 * 1000;
 const roleLocks = new Map();
 
 const ROLE_FIELDS = Object.freeze({
@@ -213,37 +216,75 @@ async function removeRewardRole(guild, member, roleKind) {
   return withRoleLock(guild.id, member.id, () => removeRewardRoleUnlocked(guild, member, roleKind));
 }
 
-export async function reconcileTagRepRole(guild, member, transition) {
+// Tag Rep role: granted on adopt, revoked INSTANTLY on a confirmed
+// drop (bleed/greed-style). Only FG roles get a grace period.
+// Only bot-granted roles are removed.
+export async function reconcileTagRepRole(guild, member, transition, { now = Date.now() } = {}) {
   const config = getRepConfig(guild.id);
   if (transition === 'adopted') {
-    if (config?.rep_role_enabled) await addRewardRole(guild, member, 'rep');
-    return;
-  }
-  if (transition !== 'dropped') return;
-  await withRoleLock(guild.id, member.id, async () => {
-    const grant = getRepRoleGrant(guild.id, member.id, 'rep');
-    if (grant?.granted_by_bot) {
-      setRepRoleGrant(guild.id, member.id, 'rep', {
-        roleId: grant.role_id,
-        grantedByBot: true,
-        removeAfter: Date.now() + THREE_HOURS,
-      });
+    if (config?.rep_role_enabled) {
+      const { role, added } = await addRewardRole(guild, member, 'rep');
+      if (added) {
+        logEvent(guild.client ?? null, guild, 'roles', {
+          title: 'Rep role granted',
+          summary: `${personLabel(member)} is repping the **${guild.name}** tag and was granted <@&${role.id}>.`,
+        });
+      }
+      return { granted: added };
     }
-  });
+    return { granted: false };
+  }
+  if (transition !== 'dropped') return { revoked: false };
+  const grant = getRepRoleGrant(guild.id, member.id, 'rep');
+  if (!grant?.granted_by_bot) return { revoked: false };
+  const removed = await removeRewardRole(guild, member, 'rep');
+  if (removed) {
+    logEvent(guild.client ?? null, guild, 'roles', {
+      title: 'Rep role revoked',
+      summary: `${personLabel(member)} stopped repping the **${guild.name}** tag, so their Rep role was removed instantly. Repping again restores it.`,
+    });
+  }
+  return { revoked: removed };
 }
 
 export async function reconcileVanityRep(client, guild, member, matchesVanity) {
   const config = getRepConfig(guild.id);
   if (!config) return;
   if (!config.vanity_vc_enabled || !config.vanity_code || !matchesVanity) {
-    if (getRepRoleGrant(guild.id, member.id, 'vanity_vc')) {
-      await removeRewardRole(guild, member, 'vanity_vc');
+    const grant = getRepRoleGrant(guild.id, member.id, 'vanity_vc');
+    if (grant) {
+      const removed = await removeRewardRole(guild, member, 'vanity_vc');
+      if (removed && grant.granted_by_bot) {
+        const disabled = !config.vanity_vc_enabled || !config.vanity_code;
+        logEvent(client, guild, 'roles', {
+          title: 'Vanity VC revoked',
+          summary: disabled
+            ? `${personLabel(member)} lost **Vanity VC** in **${guild.name}** because vanity rewards were turned off.`
+            : `${personLabel(member)} stopped repping the **${guild.name}** vanity in their status, so **Vanity VC** was removed instantly. Repping it again restores it.`,
+        });
+        // Losing the vanity may end their FG qualification (if they are
+        // not repping the tag either): revoke FG access the same way.
+        // Unknown tag state never revokes (handled inside).
+        await handleFgQualificationLoss(guild, member, {
+          reason: 'stopped repping the vanity',
+        }).catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'vanity-loss', outcome: 'failed', error: error.message });
+        });
+        if (!disabled) {
+          await sendRevokeDm(client, guild, member,
+            { kind: 'vanity', tag: config.vanity_code }).catch(() => false);
+        }
+      }
     }
     return;
   }
   if (isRepRoleSuspended(guild.id, member.id, 'vanity_vc')) return;
   const { role, added } = await addRewardRole(guild, member, 'vanity_vc');
   if (!added) return;
+
+  // Re-earning the vanity restores retained FG access.
+  await restorePersonalRole(guild, member).catch(() => null);
+  await restoreSharedFgRoles(guild, member).catch(() => null);
 
   // Same minimal thank-you + perks embed as tag adoption. Routing
   // (vanity channel -> tag announcement -> log) and the DM toggle /
@@ -321,16 +362,33 @@ export async function expireRepRoleGrants(client, now = Date.now()) {
         });
       }
       deleteRepRoleGrant(grant.guild_id, grant.user_id, 'rep');
+      if (member) {
+        logEvent(client, guild, 'roles', {
+          title: 'Rep role revoked',
+          summary: `${personLabel(member)} did not re-adopt the **${guild.name}** tag before the grace period ended, so their Rep role was removed. Repping again restores it.`,
+        });
+      }
     });
   }
 }
 
 export async function grantTop10Role(guild, member) {
-  return addRewardRole(guild, member, 'top10');
+  const result = await addRewardRole(guild, member, 'top10');
+  if (result.added) {
+    await restorePersonalRole(guild, member).catch(() => null);
+    await restoreSharedFgRoles(guild, member).catch(() => null);
+  }
+  return result;
 }
 
 export async function revokeTop10Role(guild, member) {
-  return removeRewardRole(guild, member, 'top10');
+  const removed = await removeRewardRole(guild, member, 'top10');
+  if (removed) {
+    await handleFgQualificationLoss(guild, member, {
+      reason: 'lost their VC perm role',
+    }).catch(() => null);
+  }
+  return removed;
 }
 
 export async function removeRoleForAbuse(guild, member, roleKind) {

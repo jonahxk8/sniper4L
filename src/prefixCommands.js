@@ -16,7 +16,9 @@ import {
   authAddFlow, decisionButtons, fgViewOptions, iconPatch, mainFlow, meEmbed,
   shareOfferPayload,
 } from './commands/fg.js';
-import { computeCapabilities } from './capabilities.js';
+import { computeCapabilities, canUseGate } from './capabilities.js';
+import { restoreDeletedRole } from './deletedRoles.js';
+import { deletedRolesEmbed } from './commands/roles.js';
 import { resolveHelpTopic } from './helpData.js';
 import { helpPayload as buildHelpPayload, sendPrefixHelp } from './commands/help.js';
 
@@ -43,6 +45,11 @@ export function parsePrefixCommand(content) {
   if (command === 'main') {
     const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
     return { command: 'fg', sub: 'main', rest, args: rest ? rest.split(/\s+/) : [] };
+  }
+  if (command === 'roles') {
+    const sub = match[2] ? match[2].toLowerCase() : null;
+    const rest = (match[3] ?? '').trim();
+    return { command: 'roles', sub, rest, args: rest ? rest.split(/\s+/) : [] };
   }
   if (command !== 'fg') return null;
   // Bare ,fg has no subcommand: it points at help (guard-style), it is
@@ -100,6 +107,29 @@ export async function handlePrefixMessage(message, client) {
       return true;
     }
     const { sub, rest, args } = parsed;
+    if (parsed.command === 'roles') {
+      if (!canUseGate('whitelisted', computeCapabilities(guild, member))) {
+        throw new BotError('MISSING_PERMISSION',
+          'Only the server owner, the configured bot owner, or a whitelisted member can use ,roles.');
+      }
+      if (sub === 'deleted' || sub === null) {
+        const page = Number.parseInt(rest, 10) || 1;
+        await send({ embeds: [deletedRolesEmbed(client, guild, page)] });
+        return true;
+      }
+      if (sub === 'restore') {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,roles restore <cache id or exact role name>');
+        const result = await restoreDeletedRole(guild, rest, { actor: member });
+        await sendText(`Brought back **${result.entry.name}** as <@&${result.role.id}>. `
+          + `${result.reassigned} member(s) reassigned`
+          + `${result.relinked.length ? `; re-linked: ${result.relinked.join(', ')}` : ''}`
+          + `${result.fgRelinked ? '; FG ownership/shares/auth re-linked' : ''}.`
+          + (result.notes.length ? ` Notes: ${result.notes.join('; ')}.` : ''));
+        return true;
+      }
+      await sendPrefixHelp(message, 'roles');
+      return true;
+    }
     if (sub === null) {
       // Bare ,fg points at FG help, no usage wall.
       await sendPrefixHelp(message, 'fg');

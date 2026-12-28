@@ -1,7 +1,8 @@
 import { Collection } from 'discord.js';
 import {
-  db, getTagConfig, getTagMember, tagLogChannelId,
-  upsertTagConfig, upsertTagMember,
+  db, getRepConfig, getRepRoleGrant, getTagConfig, getTagMember,
+  listAllPersonalShares, listMilestoneGrants, listPersonalRoles, listRepRoleGrants,
+  listTagMembers, tagLogChannelId, upsertTagConfig, upsertTagMember,
 } from './database.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
@@ -12,8 +13,11 @@ import { badgeName, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTran
 import { sendRepThanks, setThanksState } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
-import { reconcileTagRepRole } from './repRewards.js';
-import { restorePersonalRole, schedulePersonalRemoval } from './personalRoles.js';
+import { reconcileCachedVanityPresences, reconcileTagRepRole } from './repRewards.js';
+import {
+  handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
+} from './personalRoles.js';
+import { formatGrace, recordReppingSweep, reppingSettings } from './repping.js';
 
 const guildLocks = new Map();
 const memberLocks = new Map();
@@ -47,8 +51,24 @@ async function reconcileMember(client, guild, member) {
   memberLocks.set(key, true);
   try {
     let fresh = member;
-    fresh = await guild.members.fetch({ user: member.id, force: true }).catch(() => member);
-    const primary = readPrimaryGuild(fresh);
+    let fetchFailed = false;
+    fresh = await guild.members.fetch({ user: member.id, force: true })
+      .catch(() => { fetchFailed = true; return member; });
+    let primary = readPrimaryGuild(fresh);
+    // Anti-false-positive: if the force-fetch failed and the event copy
+    // says the tag dropped, re-check once; still failing = unknown,
+    // which never revokes (the fast sweep retries in ~90s).
+    if (fetchFailed && ['removed', 'other-guild'].includes(primaryGuildState(primary, guild.id))) {
+      const retry = await guild.members.fetch({ user: member.id, force: true }).catch(() => null)
+        ?? (client?.users?.fetch
+          ? await client.users.fetch(member.id, { force: true }).catch(() => null) : null);
+      if (retry) {
+        fresh = retry.user ? retry : { ...member, user: retry };
+        primary = readPrimaryGuild(fresh);
+      } else {
+        primary = { state: 'missing', identityGuildId: null, identityEnabled: null, tag: null, badge: null };
+      }
+    }
     const state = primaryGuildState(primary, guild.id);
     const previous = getTagMember(guild.id, member.id);
     if (state === 'unknown') {
@@ -108,6 +128,9 @@ async function reconcileMember(client, guild, member) {
         await restorePersonalRole(guild, fresh).catch((error) => {
           console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'restore', outcome: 'failed', error: error.message });
         });
+        await restoreSharedFgRoles(guild, fresh).catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'restore-shared', outcome: 'failed', error: error.message });
+        });
       } catch (error) {
         console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'grant', outcome: 'failed', error: error.message });
       }
@@ -158,11 +181,15 @@ async function reconcileMember(client, guild, member) {
       // upsert clears wearing_state (upsert preserves the streak columns).
       recordDrop(guild.id, member.id, dropAt);
       setThanksState(guild.id, member.id, 'tier', { lastValue: 'Bronze' });
+      let fgResult = null;
       try {
+        // Rep role: instant. FG role: 3-hour grace + warning DM
+        // (handleFgQualificationLoss), unless VC perms still qualify.
         await reconcileTagRepRole(guild, fresh, 'dropped');
-        schedulePersonalRemoval(guild.id, member.id);
+        fgResult = await handleFgQualificationLoss(guild, fresh,
+          { tagDropped: true, reason: 'stopped repping the tag', now: dropAt });
       } catch (error) {
-        console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'schedule-removal', outcome: 'failed', error: error.message });
+        console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'revoke', outcome: 'failed', error: error.message });
       }
       await removeMilestoneRoles(client, guild, fresh).catch((error) => {
         console.error('[milestones]', { guildId: guild.id, userId: member.id, action: 'remove-on-drop', outcome: 'failed', error: error.message });
@@ -170,6 +197,7 @@ async function reconcileMember(client, guild, member) {
       // Once per drop, bleed style; silently skipped if DMs are closed.
       await sendWelcomeBackDm(client, guild, fresh, {
         tag: previous?.tag ?? config.observed_tag ?? null, now: dropAt, dropAt,
+        fgDeadline: fgResult?.scheduled ? fgResult.deadline : null,
       }).catch(() => false);
       if (config.remove_on_drop && config.reward_role_id && rewardGrantedByBot) {
         const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);
@@ -178,7 +206,13 @@ async function reconcileMember(client, guild, member) {
           await fresh.roles.remove(role, 'Guild tag removed or switched').catch((error) => {
             console.error('[tag-role]', { guildId: guild.id, userId: member.id, action: 'remove', outcome: 'failed', error: error.message });
           });
-          if (!fresh.roles.cache.has(role.id)) rewardGrantedByBot = false;
+          if (!fresh.roles.cache.has(role.id)) {
+            rewardGrantedByBot = false;
+            logEvent(client, guild, 'roles', {
+              title: 'Tag reward role revoked',
+              summary: `${personLabel(fresh)} stopped repping the **${guild.name}** tag, so <@&${role.id}> was removed instantly. Repping again restores it.`,
+            });
+          }
         } else if (check.ok) {
           rewardGrantedByBot = false;
         }
@@ -188,7 +222,7 @@ async function reconcileMember(client, guild, member) {
         logEvent(client, guild, 'tag', {
           channelId: tagLogChannelId(config),
           title: 'Server tag dropped',
-          summary: `${personLabel(fresh)} ${reason} in **${guild.name}**, ending a ${endedStreakDays}d streak. Their rep roles expire in 3 hours unless they re-adopt.`,
+          summary: `${personLabel(fresh)} ${reason} in **${guild.name}**, ending a ${endedStreakDays}d streak. Rep/reward/milestone roles were removed instantly; their FG role drops in ${formatGrace(reppingSettings(guild.id).fgGraceMinutes)} unless they re-adopt or re-qualify via VC perms.`,
           fields: [
             { name: 'Member', value: `${personLabel(fresh)}\n<@${member.id}>`, inline: true },
             { name: 'Streak ended', value: `${endedStreakDays}d`, inline: true },
@@ -198,6 +232,32 @@ async function reconcileMember(client, guild, member) {
       wearingSince = null;
     }
 
+    // Drift enforcement (missed events): a confirmed state always wins,
+    // even without a clean transition (e.g. drop happened while tag
+    // data was unknown). Idempotent; unknown returned earlier.
+    if (!adopted && state === 'wearing') {
+      await reconcileTagRepRole(guild, fresh, 'adopted').catch(() => null);
+      await restorePersonalRole(guild, fresh).catch(() => null);
+      await restoreSharedFgRoles(guild, fresh).catch(() => null);
+      if (!wearingSince) wearingSince = Date.now();
+    }
+    if (!dropped && (state === 'removed' || state === 'other-guild')) {
+      const grant = getRepRoleGrant(guild.id, member.id, 'rep');
+      if (grant?.granted_by_bot) {
+        await reconcileTagRepRole(guild, fresh, 'dropped').catch(() => null);
+      }
+      await handleFgQualificationLoss(guild, fresh,
+        { tagDropped: true, reason: 'stopped repping the tag' }).catch(() => null);
+      await removeMilestoneRoles(client, guild, fresh).catch(() => 0);
+      if (config.remove_on_drop && config.reward_role_id && rewardGrantedByBot
+        && fresh.roles.cache.has(config.reward_role_id)) {
+        const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);
+        if (role && canManageRole(guild, role).ok) {
+          await fresh.roles.remove(role, 'Guild tag removed or switched').catch(() => {});
+          if (!fresh.roles.cache.has(role.id)) rewardGrantedByBot = false;
+        }
+      }
+    }
     if (state === 'wearing' && !wearingSince) wearingSince = Date.now();
     upsertTagMember(guild.id, member.id, {
       identityGuildId: primary.identityGuildId,
@@ -276,4 +336,81 @@ export function observeGuildTag(guild, member) {
     observed_secondary: parsed.secondary,
   });
   return parsed;
+}
+
+// --- Fast repping sweep (phase 7) ---
+// Every ~90s, re-check only known reppers / role holders so a missed
+// gateway event still revokes within a couple of minutes. The full
+// 15-minute reconcileGuild remains the backstop for everyone else.
+export function knownRepperIds(guildId) {
+  const ids = new Set();
+  for (const row of listTagMembers(guildId)) {
+    if (row.wearing_state === 'wearing' || row.wearing_state === 'unknown'
+      || row.reward_granted_by_bot) ids.add(row.user_id);
+  }
+  for (const kind of ['rep', 'vanity_vc']) {
+    for (const grant of listRepRoleGrants(guildId, kind)) ids.add(grant.user_id);
+  }
+  for (const row of listPersonalRoles(guildId)) {
+    if (row.active || row.remove_after || row.retained_until) ids.add(row.user_id);
+  }
+  for (const share of listAllPersonalShares(guildId)) ids.add(share.user_id);
+  for (const grant of listMilestoneGrants(guildId)) ids.add(grant.user_id);
+  return [...ids];
+}
+
+export async function reconcileKnownReppers(client, guild) {
+  const config = getTagConfig(guild.id);
+  const repConfig = getRepConfig(guild.id);
+  if (!config?.enabled && !repConfig?.vanity_vc_enabled) {
+    return { checked: 0, skipped: true };
+  }
+  const ids = knownRepperIds(guild.id);
+  let checked = 0;
+  let errors = 0;
+  for (const userId of ids) {
+    const member = guild.members.cache.get(userId)
+      ?? await guild.members.fetch(userId).catch(() => null);
+    if (!member || member.user?.bot) continue;
+    try {
+      if (config?.enabled) await reconcileMember(client, guild, member);
+      checked++;
+    } catch (error) {
+      errors++;
+      console.error('[repping-sweep]', {
+        guildId: guild.id, userId, action: 'reconcile', outcome: 'failed', error: error.message,
+      });
+    }
+  }
+  // Vanity status lives in presence: re-check cached presences too.
+  if (repConfig?.vanity_vc_enabled) {
+    await reconcileCachedVanityPresences(client, guild).catch((error) => {
+      errors++;
+      console.error('[repping-sweep]', {
+        guildId: guild.id, action: 'vanity', outcome: 'failed', error: error.message,
+      });
+    });
+  }
+  const stats = { checked, known: ids.length, errors };
+  recordReppingSweep(guild.id, stats);
+  return stats;
+}
+
+// Presence updates are frequent; use them as a throttled backstop for
+// members who are/were repping, never as the primary path.
+const presenceThrottle = new Map();
+export async function reconcileTagFromPresence(client, presence, { now = Date.now() } = {}) {
+  const guild = presence?.guild;
+  const member = presence?.member;
+  if (!guild || !member || member.user?.bot) return { skipped: true };
+  if (!getTagConfig(guild.id)?.enabled) return { skipped: true };
+  const row = getTagMember(guild.id, member.id);
+  const relevant = row?.wearing_state === 'wearing' || row?.wearing_state === 'unknown'
+    || row?.reward_granted_by_bot
+    || getRepRoleGrant(guild.id, member.id, 'rep')?.granted_by_bot;
+  if (!relevant) return { skipped: true };
+  const key = `${guild.id}:${member.id}`;
+  if (now - (presenceThrottle.get(key) ?? 0) < 30_000) return { throttled: true };
+  presenceThrottle.set(key, now);
+  return reconcileMember(client, guild, member);
 }

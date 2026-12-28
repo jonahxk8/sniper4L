@@ -368,6 +368,20 @@ db.exec(`
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (guild_id, user_id, kind)
   );
+  CREATE TABLE IF NOT EXISTS deleted_roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    name TEXT,
+    snapshot_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'deleted',
+    deleted_by TEXT,
+    deleted_at INTEGER NOT NULL,
+    restored_at INTEGER,
+    restored_role_id TEXT,
+    restored_by TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_deleted_roles_guild ON deleted_roles(guild_id, deleted_at);
   CREATE TABLE IF NOT EXISTS milestone_grants (
     guild_id TEXT NOT NULL, user_id TEXT NOT NULL, milestone_days INTEGER NOT NULL,
     role_id TEXT, granted_at INTEGER NOT NULL,
@@ -450,6 +464,27 @@ if (!personalColumns.has('fg_exempt')) {
 if (!personalColumns.has('grandfathered')) {
   db.exec('ALTER TABLE personal_roles ADD COLUMN grandfathered INTEGER NOT NULL DEFAULT 0');
   db.exec('UPDATE personal_roles SET grandfathered = 1');
+}
+// Phase 7 (instant repping): FG config/shares/auth are retained after a
+// revocation so re-repping restores them; retained_until bounds that.
+// Existing guilds migrate to instant revocation: any pending 3-hour
+// grace from before this deploy becomes due immediately (the expiry
+// sweep then revokes + retains). Grace is opt-in from /config after.
+if (!personalColumns.has('retained_until')) {
+  db.exec('ALTER TABLE personal_roles ADD COLUMN retained_until INTEGER');
+  const now = Date.now();
+  db.prepare(`UPDATE rep_role_grants SET remove_after = ?
+    WHERE role_kind = 'rep' AND granted_by_bot = 1
+      AND remove_after IS NOT NULL AND remove_after > ?`).run(now, now);
+  db.prepare(`UPDATE personal_roles SET remove_after = ?
+    WHERE active = 1 AND remove_after IS NOT NULL AND remove_after > ?`).run(now, now);
+}
+const shareColumns = new Set(db.prepare('PRAGMA table_info(personal_role_shares)').all().map((c) => c.name));
+if (!shareColumns.has('remove_after')) {
+  db.exec('ALTER TABLE personal_role_shares ADD COLUMN remove_after INTEGER');
+}
+if (!shareColumns.has('retained_until')) {
+  db.exec('ALTER TABLE personal_role_shares ADD COLUMN retained_until INTEGER');
 }
 db.exec('DROP TABLE IF EXISTS user_token');
 db.exec('DROP TABLE IF EXISTS user_tokens');
@@ -876,22 +911,22 @@ export function upsertPersonalRole(guildId, userId, patch) {
   const current = getPersonalRole(guildId, userId);
   const value = {
     role_id: null, name: null, color: null, color2: null, fg_exempt: 0, hoist: 0, mentionable: 0,
-    icon_url: null, unicode_emoji: null, share_open: 0, active: 0, remove_after: null,
+    icon_url: null, unicode_emoji: null, share_open: 0, active: 0, remove_after: null, retained_until: null,
     ...(current ?? {}), ...patch,
   };
   db.prepare(`
-    INSERT INTO personal_roles (guild_id, user_id, role_id, name, color, color2, fg_exempt, hoist, mentionable, icon_url, unicode_emoji, share_open, active, remove_after, created_at, updated_at)
-    VALUES (@guildId, @userId, @roleId, @name, @color, @color2, @fgExempt, @hoist, @mentionable, @iconUrl, @emoji, @shareOpen, @active, @removeAfter, @createdAt, @updatedAt)
+    INSERT INTO personal_roles (guild_id, user_id, role_id, name, color, color2, fg_exempt, hoist, mentionable, icon_url, unicode_emoji, share_open, active, remove_after, retained_until, created_at, updated_at)
+    VALUES (@guildId, @userId, @roleId, @name, @color, @color2, @fgExempt, @hoist, @mentionable, @iconUrl, @emoji, @shareOpen, @active, @removeAfter, @retainedUntil, @createdAt, @updatedAt)
     ON CONFLICT(guild_id, user_id) DO UPDATE SET role_id=excluded.role_id, name=excluded.name, color=excluded.color, color2=excluded.color2, fg_exempt=excluded.fg_exempt,
       hoist=excluded.hoist, mentionable=excluded.mentionable, icon_url=excluded.icon_url,
       unicode_emoji=excluded.unicode_emoji, share_open=excluded.share_open, active=excluded.active,
-      remove_after=excluded.remove_after, updated_at=excluded.updated_at
+      remove_after=excluded.remove_after, retained_until=excluded.retained_until, updated_at=excluded.updated_at
   `).run({
     guildId, userId, roleId: value.role_id, name: value.name, color: value.color, color2: value.color2 ?? null, fgExempt: value.fg_exempt ? 1 : 0,
     hoist: value.hoist ? 1 : 0, mentionable: value.mentionable ? 1 : 0,
     iconUrl: value.icon_url, emoji: value.unicode_emoji,
     shareOpen: value.share_open ? 1 : 0, active: value.active ? 1 : 0,
-    removeAfter: value.remove_after ?? null,
+    removeAfter: value.remove_after ?? null, retainedUntil: value.retained_until ?? null,
     createdAt: current?.created_at ?? Date.now(), updatedAt: Date.now(),
   });
   return getPersonalRole(guildId, userId);
@@ -920,6 +955,17 @@ export function removePersonalShare(guildId, ownerId, userId) {
 }
 export function clearPersonalShares(guildId, ownerId) {
   db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ?').run(guildId, ownerId);
+}
+export function updatePersonalShare(guildId, ownerId, userId, patch) {
+  const sets = [];
+  const values = [];
+  for (const key of ['remove_after', 'retained_until']) {
+    if (key in patch) { sets.push(`${key} = ?`); values.push(patch[key] ?? null); }
+  }
+  if (!sets.length) return false;
+  return db.prepare(`UPDATE personal_role_shares SET ${sets.join(', ')}
+    WHERE guild_id = ? AND owner_id = ? AND user_id = ?`)
+    .run(...values, guildId, ownerId, userId).changes > 0;
 }
 export function listPersonalSharesForUser(guildId, userId) {
   return db.prepare('SELECT * FROM personal_role_shares WHERE guild_id = ? AND user_id = ? ORDER BY created_at').all(guildId, userId);
@@ -1138,6 +1184,70 @@ export function listMilestoneGrants(guildId, userId = null) {
     ? db.prepare('SELECT * FROM milestone_grants WHERE guild_id = ? AND user_id = ?').all(guildId, userId)
     : db.prepare('SELECT * FROM milestone_grants WHERE guild_id = ?').all(guildId);
 }
+// --- Deleted-role cache (phase 7 add-on) ---
+export function insertDeletedRole({ guildId, roleId, name, snapshot, source = 'deleted', deletedBy = null, deletedAt = Date.now() }) {
+  db.prepare(`INSERT INTO deleted_roles
+    (guild_id, role_id, name, snapshot_json, source, deleted_by, deleted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(guildId, roleId, name ?? null, JSON.stringify(snapshot), source, deletedBy, deletedAt);
+  return db.prepare('SELECT last_insert_rowid() AS id').get().id;
+}
+function parseDeletedRole(row) {
+  if (!row) return null;
+  let snapshot = {};
+  try { snapshot = JSON.parse(row.snapshot_json); } catch {}
+  return { ...row, snapshot };
+}
+export function getDeletedRole(guildId, id) {
+  return parseDeletedRole(db.prepare(
+    'SELECT * FROM deleted_roles WHERE guild_id = ? AND id = ?').get(guildId, id));
+}
+export function listDeletedRoles(guildId, { includeRestored = false, limit = 200 } = {}) {
+  const rows = includeRestored
+    ? db.prepare('SELECT * FROM deleted_roles WHERE guild_id = ? ORDER BY deleted_at DESC LIMIT ?').all(guildId, limit)
+    : db.prepare('SELECT * FROM deleted_roles WHERE guild_id = ? AND restored_at IS NULL ORDER BY deleted_at DESC LIMIT ?').all(guildId, limit);
+  return rows.map(parseDeletedRole);
+}
+export function findDeletedRole(guildId, query) {
+  const value = String(query ?? '').trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const byId = getDeletedRole(guildId, Number(value));
+    if (byId) return byId;
+    const byRoleId = db.prepare(`SELECT * FROM deleted_roles
+      WHERE guild_id = ? AND role_id = ? ORDER BY deleted_at DESC LIMIT 1`).get(guildId, value);
+    if (byRoleId) return parseDeletedRole(byRoleId);
+  }
+  const byName = db.prepare(`SELECT * FROM deleted_roles
+    WHERE guild_id = ? AND lower(name) = lower(?) AND restored_at IS NULL
+    ORDER BY deleted_at DESC LIMIT 1`).get(guildId, value);
+  return parseDeletedRole(byName);
+}
+export function markDeletedRoleRestored(id, { restoredRoleId, restoredBy, restoredAt = Date.now() }) {
+  return db.prepare(`UPDATE deleted_roles
+    SET restored_at = ?, restored_role_id = ?, restored_by = ?
+    WHERE id = ? AND restored_at IS NULL`)
+    .run(restoredAt, restoredRoleId ?? null, restoredBy ?? null, id).changes > 0;
+}
+export function pruneDeletedRoles(guildId, { retentionDays = 90, cap = 200, now = Date.now() } = {}) {
+  const cutoff = now - retentionDays * 24 * 60 * 60 * 1000;
+  let removed = db.prepare(
+    'DELETE FROM deleted_roles WHERE guild_id = ? AND deleted_at < ?')
+    .run(guildId, cutoff).changes;
+  const rows = db.prepare(
+    'SELECT id FROM deleted_roles WHERE guild_id = ? ORDER BY deleted_at DESC').all(guildId);
+  for (const row of rows.slice(cap)) {
+    removed += db.prepare('DELETE FROM deleted_roles WHERE id = ?').run(row.id).changes;
+  }
+  return removed;
+}
+export function countDeletedRoles(guildId) {
+  const row = db.prepare(`SELECT COUNT(*) AS total,
+    SUM(CASE WHEN restored_at IS NULL THEN 1 ELSE 0 END) AS unrestored
+    FROM deleted_roles WHERE guild_id = ?`).get(guildId);
+  return { total: row?.total ?? 0, unrestored: row?.unrestored ?? 0 };
+}
+
 export function exportDatabaseBytes() {
   flushDatabase();
   return Buffer.from(sqlite.export());

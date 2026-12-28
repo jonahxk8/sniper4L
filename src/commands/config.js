@@ -31,6 +31,8 @@ import {
 } from '../vanityGuard.js';
 import { fgSettings, setFgSettings, validTimezone } from '../fgActivity.js';
 import { repThanksPreview, repThanksSettings, setRepThanksSettings } from '../repThanks.js';
+import { formatGrace, reppingSettings, setReppingSettings } from '../repping.js';
+import { deletedRoleSettings, setDeletedRoleSettings } from '../deletedRoles.js';
 
 export const CATEGORIES = Object.freeze([
   { value: 'tag', label: 'Server Tag', description: 'Tag detection, reward role, logs' },
@@ -96,6 +98,8 @@ function homeView(client, guild, userId) {
 function tagView(client, guild, userId) {
   const config = getTagConfig(guild.id) ?? upsertTagConfig(guild.id, {});
   const thanks = repThanksSettings(guild.id, 'tag');
+  const repping = reppingSettings(guild.id);
+  const deletedRoles = deletedRoleSettings(guild.id);
   return configContainer({
     title: 'Server Tag', icon: '🏷️',
     description: 'Tag wearers get the reward role and can make an FG role with ,fg create.',
@@ -106,6 +110,12 @@ function tagView(client, guild, userId) {
       { name: 'Tag Thank-You', on: thanks.enabled, subtext: 'Separate thanks + tag-wearer perks when someone wears the tag' },
       { name: 'Tag Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the tag thank-you (announcement is the main surface)' },
       { name: 'Tag Show Perks', on: thanks.showPerks, subtext: 'List tag-wearer perks in the thank-you' },
+      { name: 'Instant Revoke', on: true, subtext: 'Rep/reward/milestone roles come off the moment repping stops' },
+      { name: 'FG Grace', on: repping.fgGraceMinutes > 0, subtext: `FG role drops ${formatGrace(repping.fgGraceMinutes)} after repping stops` },
+      { name: 'FG Warning DM', on: repping.fgWarningDmEnabled, subtext: 'DM owner/holders when FG grace starts and expires' },
+      { name: 'Revoke DM', on: repping.revokeDmEnabled, subtext: 'DM when rep roles are removed' },
+      { name: 'Deleted Role Cache', on: deletedRoles.enabled, subtext: `Deleted roles kept ${deletedRoles.retentionDays} days; /roles restore brings them back` },
+      { name: 'FG Auto-Restore', on: deletedRoles.autoRestoreFg, subtext: 'Re-repping brings a deleted FG role back from cache' },
     ],
     select: { customId: cid(guild.id, userId, 'tag', 'module'), placeholder: 'Edit a module', options: [
       { label: 'Tag Detection', value: 'toggle-system' },
@@ -117,6 +127,12 @@ function tagView(client, guild, userId) {
       { label: 'Tag Show Perks', value: 'toggle-thanks-perks' },
       { label: 'Tag Thank-You Cooldown', value: 'thanks-cooldown' },
       { label: 'Preview Tag Thank-You', value: 'thanks-preview' },
+      { label: 'FG Grace Hours', value: 'fg-grace' },
+      { label: 'FG Warning DM', value: 'toggle-fg-warning' },
+      { label: 'Revoke DM', value: 'toggle-revoke-dm' },
+      { label: 'Deleted Role Cache', value: 'toggle-deleted-cache' },
+      { label: 'Deleted Role Retention', value: 'deleted-retention' },
+      { label: 'FG Auto-Restore', value: 'toggle-fg-auto-restore' },
     ] },
     extraRows: [
       new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
@@ -135,6 +151,8 @@ function tagView(client, guild, userId) {
       row(`Log Channel: ${config.log_channel_id ? `<#${config.log_channel_id}>` : 'Not set'}`, 'Adopt/drop logs only', toggleButton(cid(guild.id, userId, 'tag', 'toggle-log'), Boolean(config.log_adopt_drop))),
       row(`Tag Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat tag thank-you per member inside this window (0 = off); vanity has its own', editButton(cid(guild.id, userId, 'tag', 'thanks-cooldown'), '✎ Edit')),
       row('Preview Tag Thank-You', 'See the exact tag-wearer embed with your live perks', viewButton(cid(guild.id, userId, 'tag', 'thanks-preview'), 'Preview')),
+      row(`FG Grace: ${formatGrace(repping.fgGraceMinutes)}`, 'FG role drops this long after repping stops (warning DM first). Rep/reward/milestone/vanity roles always revoke instantly.', editButton(cid(guild.id, userId, 'tag', 'fg-grace'), '✎ Edit')),
+      row(`Deleted Role Cache: ${deletedRoles.enabled ? 'On' : 'Off'} · ${deletedRoles.retentionDays}d`, 'Every deleted role is saved; whitelisted members restore with /roles restore', editButton(cid(guild.id, userId, 'tag', 'deleted-retention'), '✎ Edit')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'tag'),
   });
@@ -160,7 +178,7 @@ function repView(client, guild, userId) {
       { name: 'FG Voice Channels', on: fg.vc.enabled, subtext: fg.vc.enabled ? 'Top 7 crews, weekly rotation' : 'Enable with /fg vc setup' },
       { name: 'Rep Tiers', on: streaks.tiersEnabled !== false, subtext: 'Bronze / Silver 7d / Gold 30d / Diamond 90d' },
       { name: 'Milestone Roles', on: streaks.milestonesEnabled !== false, subtext: '7 / 30 / 90 days wearing the tag' },
-      { name: 'Welcome-Back DM', on: streaks.welcomeDmEnabled !== false, subtext: 'One DM when the tag drops; FG role expires in 3 hours' },
+      { name: 'Revoke DM', on: reppingSettings(guild.id).revokeDmEnabled, subtext: 'DM when rep roles are removed; FG gets a 3-hour warning DM' },
     ],
     select: { customId: cid(guild.id, userId, 'rep', 'module'), placeholder: 'Edit a module', options: [
       { label: 'FG Roles', value: 'toggle-enabled' },
@@ -172,7 +190,7 @@ function repView(client, guild, userId) {
       { label: 'Leaderboard Timezone', value: 'timezone' },
       { label: 'Rep Tiers', value: 'toggle-tiers' },
       { label: 'Milestone Roles', value: 'toggle-milestones' },
-      { label: 'Welcome-Back DM', value: 'toggle-welcome' },
+      { label: 'Revoke DM', value: 'toggle-welcome' },
       { label: 'Max Holders', value: 'max-shares' },
     ] },
     extraRows: [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
@@ -528,6 +546,19 @@ export async function handleConfigComponent(interaction, client) {
     else if (action === 'toggle-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id, 'tag').enabled }, 'tag');
     else if (action === 'toggle-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id, 'tag').dmEnabled }, 'tag');
     else if (action === 'toggle-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id, 'tag').showPerks }, 'tag');
+    else if (action === 'toggle-fg-warning') setReppingSettings(guild.id, { fgWarningDmEnabled: !reppingSettings(guild.id).fgWarningDmEnabled });
+    else if (action === 'toggle-revoke-dm') setReppingSettings(guild.id, { revokeDmEnabled: !reppingSettings(guild.id).revokeDmEnabled });
+    else if (action === 'toggle-deleted-cache') setDeletedRoleSettings(guild.id, { enabled: !deletedRoleSettings(guild.id).enabled });
+    else if (action === 'toggle-fg-auto-restore') setDeletedRoleSettings(guild.id, { autoRestoreFg: !deletedRoleSettings(guild.id).autoRestoreFg });
+    else if (action === 'fg-grace') {
+      return interaction.showModal(modal(guild.id, userId, 'tag', 'fg-grace', 'FG grace', [
+        { id: 'hours', label: 'Hours before FG role drops (0-168, 0 = instant)', max: 6, value: String(reppingSettings(guild.id).fgGraceMinutes / 60) },
+      ]));
+    } else if (action === 'deleted-retention') {
+      return interaction.showModal(modal(guild.id, userId, 'tag', 'deleted-retention', 'Deleted role cache', [
+        { id: 'days', label: 'Days to keep deleted roles (1-3650)', max: 4, value: String(deletedRoleSettings(guild.id).retentionDays) },
+      ]));
+    }
     else if (action === 'thanks-cooldown') {
       return interaction.showModal(modal(guild.id, userId, 'tag', 'thanks-cooldown', 'Tag thank-you cooldown', [
         { id: 'hours', label: 'Hours between tag thank-yous (0-720, 0 = off)', max: 3, value: String(repThanksSettings(guild.id, 'tag').cooldownHours) },
@@ -550,8 +581,11 @@ export async function handleConfigComponent(interaction, client) {
     else if (action === 'toggle-hoist') upsertPersonalRoleConfig(guild.id, { allow_hoist: !config.allow_hoist });
     else if (action === 'toggle-mentionable') upsertPersonalRoleConfig(guild.id, { allow_mentionable: !config.allow_mentionable });
     else if (action === 'toggle-icon') upsertPersonalRoleConfig(guild.id, { allow_icon: !config.allow_icon });
-    else if (['toggle-tiers', 'toggle-milestones', 'toggle-welcome'].includes(action)) {
-      const key = { 'toggle-tiers': 'tiersEnabled', 'toggle-milestones': 'milestonesEnabled', 'toggle-welcome': 'welcomeDmEnabled' }[action];
+    else if (action === 'toggle-welcome') {
+      setReppingSettings(guild.id, { revokeDmEnabled: !reppingSettings(guild.id).revokeDmEnabled });
+    }
+    else if (['toggle-tiers', 'toggle-milestones'].includes(action)) {
+      const key = { 'toggle-tiers': 'tiersEnabled', 'toggle-milestones': 'milestonesEnabled' }[action];
       const streaks = getGuildSetting(guild.id, 'streaks', {}) ?? {};
       setGuildSetting(guild.id, 'streaks', { ...streaks, [key]: streaks[key] === false });
     }
@@ -735,7 +769,19 @@ export async function handleConfigModal(interaction, client) {
   if (action === 'module' && interaction.values?.[0]) action = interaction.values[0];
   const value = (id) => interaction.fields.getTextInputValue(id).trim();
 
-  if (category === 'tag' && action === 'thanks-cooldown') {
+  if (category === 'tag' && action === 'fg-grace') {
+    const hours = Number(value('hours'));
+    if (!Number.isFinite(hours) || hours < 0 || hours > 168) {
+      throw new BotError('BAD_INPUT', 'FG grace must be 0-168 hours (0 drops the FG role instantly).');
+    }
+    setReppingSettings(guild.id, { fgGraceMinutes: Math.round(hours * 60) });
+  } else if (category === 'tag' && action === 'deleted-retention') {
+    const days = Number(value('days'));
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      throw new BotError('BAD_INPUT', 'Retention must be 1-3650 days.');
+    }
+    setDeletedRoleSettings(guild.id, { retentionDays: days });
+  } else if (category === 'tag' && action === 'thanks-cooldown') {
     const hours = Number(value('hours'));
     if (!Number.isFinite(hours) || hours < 0 || hours > 720) {
       throw new BotError('BAD_INPUT', 'Cooldown must be 0-720 hours (0 turns it off).');

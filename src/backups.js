@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  exportDatabaseBytes, getGuardConfig, getIconConfig, getPersonalRoleConfig,
+  exportDatabaseBytes, getGuardConfig, getIconConfig, getPersonalRoleConfig, insertDeletedRole, listDeletedRoles,
   getRepConfig, getTagConfig, listGuildSettings, listIconImages,
   replaceDatabaseBytes, setGuildSetting, upsertGuardConfig, upsertIconConfig,
   upsertPersonalRoleConfig, upsertRepConfig, upsertTagConfig,
@@ -287,6 +287,16 @@ export function exportConfig(guild) {
     // Allowlist only: the guard snapshot/baseline is never exported.
     guard: { allowlist: [...(guard?.allowlist ?? [])] },
     settings: scrubSecrets(listGuildSettings(guildId)),
+    // Deleted-role cache metadata. Icon BYTES are not in the config
+    // export (they can be large); they live in the full database
+    // backup. Icon URL/emoji metadata is included.
+    deletedRoles: listDeletedRoles(guildId, { includeRestored: true, limit: 1000 })
+      .map((entry) => ({
+        roleId: entry.role_id, name: entry.name, source: entry.source,
+        deletedBy: entry.deleted_by, deletedAt: entry.deleted_at,
+        restoredAt: entry.restored_at, restoredRoleId: entry.restored_role_id,
+        snapshot: { ...entry.snapshot, iconBase64: null },
+      })),
   };
 }
 
@@ -420,6 +430,11 @@ export function validateImport(obj) {
   }
   if (obj.settings !== undefined && obj.settings !== null) {
     assertPlainObject(obj.settings, 'settings');
+  }
+  if (obj.deletedRoles !== undefined && obj.deletedRoles !== null) {
+    if (!Array.isArray(obj.deletedRoles) || obj.deletedRoles.length > 1000) {
+      fail('Import file: deletedRoles must be a list of at most 1000 cache entries.');
+    }
   }
   return obj;
 }
@@ -571,6 +586,30 @@ export function applyImport(guild, obj) {
       applied += 1;
     }
     if (applied) lines.push(`Applied ${applied} saved setting group(s) (logs and similar).`);
+  }
+  if (Array.isArray(obj.deletedRoles) && obj.deletedRoles.length) {
+    const existing = new Set(listDeletedRoles(guild.id, { includeRestored: true, limit: 1000 })
+      .map((entry) => `${entry.role_id}:${entry.deleted_at}`));
+    let imported = 0;
+    for (const entry of obj.deletedRoles.slice(0, 1000)) {
+      if (!entry || typeof entry !== 'object' || !entry.snapshot
+        || typeof entry.snapshot !== 'object') continue;
+      const key = `${entry.roleId}:${entry.deletedAt}`;
+      if (existing.has(key)) continue;
+      insertDeletedRole({
+        guildId: guild.id,
+        roleId: String(entry.roleId ?? 'unknown'),
+        name: entry.name ?? entry.snapshot.name ?? null,
+        snapshot: { ...entry.snapshot, iconBase64: null },
+        source: entry.source ?? 'imported',
+        deletedBy: entry.deletedBy ?? null,
+        deletedAt: Number(entry.deletedAt) || Date.now(),
+      });
+      imported++;
+    }
+    if (imported) {
+      lines.push(`Imported ${imported} deleted-role cache entr${imported === 1 ? 'y' : 'ies'} (icon bytes are only in full database backups).`);
+    }
   }
   if (!lines.length) lines.push('Nothing to apply: the import file had no settings sections.');
   return lines;

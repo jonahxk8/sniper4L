@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { PermissionFlagsBits } from 'discord.js';
+import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
 import { bleedEmbed } from './bleed.js';
 import {
   databaseFilePath, flushDatabase, getGuardConfig, getIconConfig,
@@ -12,6 +12,8 @@ import { guardSettings } from './vanityGuard.js';
 import { trackingHealth } from './fgActivity.js';
 import { tagTrackingHealth } from './streaks.js';
 import { repThanksSettings } from './repThanks.js';
+import { formatGrace, reppingDrift, reppingSettings, reppingSweepHealth } from './repping.js';
+import { deletedRoleCacheHealth } from './deletedRoles.js';
 
 // /doctor health checks. evaluateDoctorChecks is pure: runDoctor gathers
 // the facts from Discord/disk/DB, the evaluator turns them into checks.
@@ -243,6 +245,51 @@ function guardScopeCheck(input) {
   return check('Guard scope', 'pass', detail);
 }
 
+function reppingCheck(input) {
+  const repping = input.repping;
+  if (!repping) {
+    return check('Repping system', 'warn', 'Repping health was not checked.',
+      'Run /doctor again; if it persists, check tag detection in /config > Server Tag.');
+  }
+  const problems = [];
+  if (repping.presenceIntent === false) {
+    problems.push('Guild Presences intent is not enabled in the bot code/config, so vanity-status drops cannot be detected');
+  }
+  if (repping.sweepAgeMs != null && repping.sweepAgeMs > 5 * 60_000) {
+    problems.push(`fast repping sweep last ran ${Math.round(repping.sweepAgeMs / 60000)}m ago (expected every ~90s)`);
+  }
+  if (repping.drift?.length) {
+    problems.push(`${repping.drift.length} drift item(s): ${repping.drift.slice(0, 3).join('; ')}`);
+  }
+  const detail = `Instant revoke for Rep/reward/milestone/vanity; FG grace ${formatGrace(repping.fgGraceMinutes)} with warning DM ${repping.fgWarningDmEnabled ? 'on' : 'off'}; `
+    + `presence intent ${repping.presenceIntent === true ? 'enabled (portal approval cannot be verified from inside)' : repping.presenceIntent === false ? 'missing' : 'unknown'}; `
+    + (repping.sweepAgeMs == null
+      ? 'fast sweep has not run yet this boot'
+      : `fast sweep ran ${Math.max(0, Math.round(repping.sweepAgeMs / 1000))}s ago (${repping.sweepChecked ?? 0} known repper(s) checked)`)
+    + '. Unknown tag/presence data never revokes.';
+  if (problems.length) {
+    return check('Repping system', 'warn', `${detail} Issues: ${problems.join('; ')}.`,
+      'Enable Server Members + Presence intents in the Developer Portal, then /tag sync. Drift self-heals on the next sweep.');
+  }
+  return check('Repping system', 'pass', detail);
+}
+
+function deletedRoleCacheCheck(input) {
+  const cache = input.deletedRoleCache;
+  if (!cache) {
+    return check('Deleted role cache', 'warn', 'Cache health was not checked.',
+      'Run /doctor again; manage it in /config > Server Tag.');
+  }
+  if (!cache.enabled) {
+    return check('Deleted role cache', 'warn',
+      'Deleted-role cache is off, so deleted roles cannot be brought back.',
+      'Turn it on in /config > Server Tag.');
+  }
+  return check('Deleted role cache', 'pass',
+    `${cache.unrestored} restorable / ${cache.total} total cached role(s), kept ${cache.retentionDays} days (cap ${cache.cap}/guild). `
+    + `FG auto-restore on re-rep is ${cache.autoRestoreFg ? 'on' : 'off'}. Restore with /roles restore <id>.`);
+}
+
 function messageContentCheck() {
   // Honest limit: a bot cannot read its own privileged-intent approval
   // state from inside Discord. Prefix commands receiving message text is
@@ -265,6 +312,8 @@ export function evaluateDoctorChecks(input = {}) {
     guardBaselineCheck(safe),
     guardScopeCheck(safe),
     trackingCheck(safe),
+    reppingCheck(safe),
+    deletedRoleCacheCheck(safe),
     messageContentCheck(),
   ];
 }
@@ -466,6 +515,26 @@ export async function runDoctor(client, guild) {
         logUnguarded: scope.logUnguarded,
         staleIds,
       };
+    })(),
+    repping: (() => {
+      try {
+        const drift = reppingDrift(guild);
+        const sweep = reppingSweepHealth(guild.id);
+        const intents = client?.options?.intents;
+        return {
+          fgGraceMinutes: drift.fgGraceMinutes,
+          fgWarningDmEnabled: reppingSettings(guild.id).fgWarningDmEnabled,
+          drift: drift.details,
+          presenceIntent: intents?.has
+            ? Boolean(intents.has(GatewayIntentBits.GuildPresences))
+            : null,
+          sweepAgeMs: sweep ? Date.now() - sweep.at : null,
+          sweepChecked: sweep?.checked ?? null,
+        };
+      } catch { return null; }
+    })(),
+    deletedRoleCache: (() => {
+      try { return deletedRoleCacheHealth(guild.id); } catch { return null; }
     })(),
     tracking: (() => {
       try {
