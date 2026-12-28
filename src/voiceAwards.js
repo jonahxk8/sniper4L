@@ -1,6 +1,8 @@
 import { getRepConfig, getVoiceAward, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, startVoiceSession, heartbeatVoiceSession, closeVoiceSession, updateVoiceAward, deleteRepRoleGrant } from './database.js';
 import { grantTop10Role, revokeTop10Role, expireRepRoleGrants } from './repRewards.js';
 import { expirePersonalRoles } from './personalRoles.js';
+import { bleedEmbed, personLabel } from './bleed.js';
+import { logEvent } from './logs.js';
 
 const PACIFIC = 'America/Los_Angeles';
 const WEEKDAY_NUMBER = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
@@ -148,7 +150,13 @@ async function syncTop10Role(guild) {
   for (const grant of listRepRoleGrants(guild.id, 'top10')) {
     if (winners.has(grant.user_id)) continue;
     const member = await guild.members.fetch(grant.user_id).catch(() => null);
-    if (member) await revokeTop10Role(guild, member);
+    if (member) {
+      await revokeTop10Role(guild, member);
+      logEvent(guild.client, guild, 'voice', {
+        title: 'Top 10 VC removed', action: 'top10-remove', target: member,
+        summary: `${personLabel(member)} no longer holds **Top 10 VC** in **${guild.name}**.`,
+      });
+    }
     else deleteRepRoleGrant(guild.id, grant.user_id, 'top10');
   }
   for (const userId of winners) {
@@ -156,7 +164,15 @@ async function syncTop10Role(guild) {
     if (!member || member.user.bot) continue;
     const result = await grantTop10Role(guild, member);
     if (result.added) {
-      await member.send(`You earned the ${result.role.name} voice activity role in ${guild.name}.`).catch(() => {});
+      logEvent(guild.client, guild, 'voice', {
+        title: 'Top 10 VC granted', action: 'top10-grant', target: member,
+        summary: `${personLabel(member)} earned **${result.role.name}** in **${guild.name}**.`,
+      });
+      await member.send({ embeds: [bleedEmbed(guild.client, {
+        title: 'Top 10 VC',
+        summary: `${personLabel(member)} earned the **${result.role.name}** voice activity role in **${guild.name}**.`,
+        footer: guild.name,
+      })], allowedMentions: { parse: [] } }).catch(() => {});
     }
   }
 }

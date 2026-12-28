@@ -11,13 +11,16 @@ import {
   TextInputStyle,
   PermissionFlagsBits,
 } from 'discord.js';
-import { getTagConfig, getTagMember, upsertTagConfig } from '../database.js';
+import { getTagConfig, getTagMember, listMilestoneGrants, upsertTagConfig } from '../database.js';
+import { bleedEmbed, personLabel, resolveMember } from '../bleed.js';
+import { leaderboard, milestoneDue, streakDays, tierForMember, totalDays, weeklyTop } from '../streaks.js';
 import { badgeName, parseBadgeHash, readPrimaryGuild, primaryGuildState } from '../guildTag.js';
 import { checkManageGuild, canManageRole } from '../permissions.js';
 import { BotError } from '../errors.js';
 import { colors, makeEmbed, normalizeHex, parseEmbedColor } from '../ui.js';
 import { reconcileGuild } from '../tagReconcile.js';
 import { ownsTagPanel } from '../panel.js';
+import { logEvent } from '../logs.js';
 
 export const data = new SlashCommandBuilder()
   .setName('tag')
@@ -26,7 +29,11 @@ export const data = new SlashCommandBuilder()
   .addSubcommand((sub) => sub
     .setName('status')
     .setDescription('Show Server Tag status')
-    .addUserOption((option) => option.setName('member').setDescription('Member to inspect')))
+    .addUserOption((option) => option.setName('member').setDescription('Member to inspect'))
+    .addStringOption((option) => option.setName('name')
+      .setDescription('Or find them by username / display name')
+      .setMaxLength(100)))
+  .addSubcommand((sub) => sub.setName('leaderboard').setDescription('Top rep streaks in this server'))
   .addSubcommand((sub) => sub.setName('sync').setDescription('Reconcile Server Tag state now'));
 
 function ownCustomId(guildId, userId, action) {
@@ -115,7 +122,10 @@ async function showConfig(interaction, client) {
 }
 
 async function showStatus(interaction, client) {
-  const member = interaction.options.getMember('member') ?? interaction.member;
+  const nameQuery = interaction.options.getString('name');
+  const member = nameQuery
+    ? await resolveMember(interaction.guild, nameQuery)
+    : interaction.options.getMember('member') ?? interaction.member;
   if (!member) throw new BotError('NOT_FOUND', 'That member could not be found.');
   let fresh = member;
   if (interaction.guild?.members?.fetch) fresh = await interaction.guild.members.fetch({ user: member.id, force: true }).catch(() => member);
@@ -131,24 +141,74 @@ async function showStatus(interaction, client) {
       thumbnail = fresh.user.guildTagBadgeURL?.({ size: 128 });
     }
   } catch {}
+  const tier = tierForMember(interaction.guildId, member.id);
+  const grantedMilestones = listMilestoneGrants(interaction.guildId, member.id)
+    .map((g) => g.milestone_days).sort((a, b) => a - b);
+  const reachedMilestones = [...new Set([...milestoneDue(streakDays(stored)), ...grantedMilestones])]
+    .sort((a, b) => a - b);
   const fields = [
+    { name: 'Member', value: `${personLabel(fresh)}\n<@${member.id}>`, inline: true },
     { name: 'Wearing server tag', value: state === 'wearing' ? 'Yes' : state === 'removed' ? 'No' : state === 'other-guild' ? 'Wearing another server' : 'Unknown', inline: true },
     { name: 'Tag', value: primary.tag ?? 'Unknown', inline: true },
     { name: 'Badge', value: badgeName(parsed.badgeType), inline: true },
+    { name: 'Current streak', value: `${streakDays(stored)}d`, inline: true },
+    { name: 'Total wearing', value: `${totalDays(stored)}d`, inline: true },
+    { name: 'Rep tier', value: `${tier.name}${tier.grandfathered ? ' (grandfathered)' : ''}`, inline: true },
+    { name: 'Milestones', value: reachedMilestones.length ? reachedMilestones.map((d) => `${d}d`).join(' · ') : 'None yet (7d · 30d · 90d)', inline: true },
     { name: 'Primary', value: parsed.primary ?? 'Unknown', inline: true },
     { name: 'Secondary', value: parsed.secondary ?? 'Unknown', inline: true },
     { name: 'Tracked since', value: stored?.wearing_since ? new Date(stored.wearing_since).toISOString() : 'Unknown', inline: false },
   ];
   await interaction.reply({
-    embeds: [makeEmbed(client, {
-      title: `${member.displayName} | Server Tag`,
-      description: 'Identity status from Discord.',
+    embeds: [bleedEmbed(client, {
+      title: 'Server Tag status',
+      summary: `${personLabel(fresh)} in **${interaction.guild.name}** — ${state === 'wearing' ? 'wearing the server tag' : state === 'other-guild' ? 'wearing another server tag' : state === 'removed' ? 'not wearing a server tag' : 'tag state unknown'}.`,
       accent: parsed.primary ? parseEmbedColor(parsed.primary) : accentFromConfig(config),
       fields,
       thumbnail,
       footer: 'Guild Tag status',
     })],
+    allowedMentions: { parse: [] },
     ephemeral: true,
+  });
+}
+
+async function showLeaderboard(interaction, client) {
+  const guild = interaction.guild;
+  const nameFor = (userId) => {
+    const cached = guild.members.cache.get(userId);
+    return cached ? personLabel(cached) : `<@${userId}>`;
+  };
+  const top = leaderboard(guild.id, { limit: 10 });
+  const weekly = weeklyTop(guild.id, { limit: 10 });
+  const streakLines = top.map((row, index) => {
+    const tier = tierForMember(guild.id, row.userId);
+    return `${index + 1}. ${nameFor(row.userId)} — **${row.streakDays}d** streak · ${row.totalDays}d total · ${tier.name}`;
+  });
+  const weeklyLines = weekly.map((row, index) =>
+    `${index + 1}. ${nameFor(row.userId)} — **${Math.floor(row.weeklyDays)}d** this week · ${row.totalDays}d total`);
+  await interaction.reply({
+    allowedMentions: { parse: [] },
+    embeds: [bleedEmbed(client, {
+      title: 'Rep leaderboard',
+      summary: top.length
+        ? `Longest current tag streaks in **${guild.name}**. Keep wearing the tag to climb.`
+        : `Nobody is wearing the **${guild.name}** tag yet, so there is no streak to rank.`,
+      accent: accentFromConfig(getTagConfig(guild.id)),
+      fields: [
+        {
+          name: 'Current streak — top 10',
+          value: streakLines.length ? streakLines.join('\n').slice(0, 1024) : 'No current streaks.',
+          inline: false,
+        },
+        {
+          name: 'Weekly top',
+          value: weeklyLines.length ? weeklyLines.join('\n').slice(0, 1024) : 'No one wore the tag this week.',
+          inline: false,
+        },
+      ],
+      footer: `${guild.name} | Rep streaks`,
+    })],
   });
 }
 
@@ -156,12 +216,22 @@ export async function execute(interaction, client) {
   if (!interaction.guildId) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   const sub = interaction.options.getSubcommand();
   const permissionError = checkManageGuild(interaction);
-  if (permissionError && sub !== 'status') throw new BotError('MISSING_PERMISSION', permissionError);
+  if (permissionError && !['status', 'leaderboard'].includes(sub)) {
+    throw new BotError('MISSING_PERMISSION', permissionError);
+  }
   if (sub === 'config') return showConfig(interaction, client);
   if (sub === 'status') return showStatus(interaction, client);
+  if (sub === 'leaderboard') return showLeaderboard(interaction, client);
 
   await interaction.deferReply({ ephemeral: true });
   const result = await reconcileGuild(client, interaction.guild);
+  if (!result.cooldown && !result.locked) {
+    logEvent(client, interaction.guild, 'tag', {
+      title: 'Server Tag sync', action: 'tag-sync', actor: interaction.member ?? interaction.user,
+      summary: `${personLabel(interaction.member ?? interaction.user)} synced Server Tags in **${interaction.guild.name}**: scanned ${result.scanned}, adopted ${result.adopted}, dropped ${result.dropped}.`,
+      details: result,
+    });
+  }
   if (result.cooldown) throw new BotError('COOLDOWN', 'A sync was started for this guild less than 60 seconds ago.');
   if (result.locked) throw new BotError('IN_PROGRESS', 'A reconciliation is already in progress for this guild.');
   await interaction.editReply({

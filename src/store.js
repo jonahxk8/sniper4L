@@ -5,7 +5,10 @@ export const dataDirPath = path.resolve(process.env.DATA_DIR ?? path.join(proces
 fs.mkdirSync(dataDirPath, { recursive: true });
 
 const configFile = path.join(dataDirPath, 'config.json');
-const tokenFile = path.join(dataDirPath, 'token.txt');
+
+// Migration: user-token storage was removed in phase 2. Delete any legacy
+// token file so a stored user token cannot linger on disk.
+try { fs.rmSync(path.join(dataDirPath, 'token.txt'), { force: true }); } catch {}
 
 export const config = {
   guildId: null,
@@ -24,33 +27,16 @@ function writeAtomic(file, contents) {
 
 if (fs.existsSync(configFile)) {
   try {
-    Object.assign(config, JSON.parse(fs.readFileSync(configFile, 'utf8')));
+    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    delete parsed.token;
+    Object.assign(config, parsed);
   } catch (e) {
     console.warn('[store] config.json unreadable, using defaults:', e.message);
   }
 }
 
-if (fs.existsSync(tokenFile)) {
-  config.token = fs.readFileSync(tokenFile, 'utf8').trim() || undefined;
-} else if (process.env.USER_TOKEN) {
-  setToken(process.env.USER_TOKEN.trim());
-  console.log('[store] seeded token from USER_TOKEN env');
-}
-
 export function saveConfig() {
-  const { token, ...rest } = config;
-  writeAtomic(configFile, JSON.stringify(rest, null, 2));
-}
-
-export function setToken(value) {
-  config.token = value;
-  writeAtomic(tokenFile, value);
-  try { fs.chmodSync(tokenFile, 0o600); } catch {}
-}
-
-export function clearToken() {
-  delete config.token;
-  fs.rmSync(tokenFile, { force: true });
+  writeAtomic(configFile, JSON.stringify(config, null, 2));
 }
 
 export function storageReport() {

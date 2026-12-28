@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client, Collection, Events, GatewayIntentBits, REST, Routes } from 'discord.js';
-import { config, storageReport } from './store.js';
-import { UserRest } from './rest.js';
+import { storageReport } from './store.js';
 import { startHealthServer } from './health.js';
 import { acknowledgeError } from './errors.js';
 import { getGuardConfig, getTagConfig, flushDatabase } from './database.js';
@@ -21,6 +20,12 @@ import { handleOwnerLeft, handlePersonalRoleDeleted } from './personalRoles.js';
 import { handleVoiceStateUpdate, startVoiceAwardServices } from './voiceAwards.js';
 import { handleVoiceAuditEntry } from './voiceAbuse.js';
 import { applyTop10VoicePermissions, applyVanityVoicePermissions, reconcileVanityPresence } from './repRewards.js';
+import { recordAuditEntry } from './vanityGuard.js';
+import { startBackupService } from './backups.js';
+import { startCleanupService } from './cleanup.js';
+import { startStreakService } from './streaks.js';
+import { flushPendingLogsAndDms, logEvent, logSettings } from './logs.js';
+import { personLabel } from './bleed.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -30,7 +35,7 @@ if (!OWNER_ID) throw new Error('OWNER_ID missing from environment');
 
 const store = storageReport();
 console.log(`[boot] storage=${store.dir} persistent=${store.persistent}`);
-if (!store.persistent) console.warn('[boot] DATA_DIR unset — token will not survive a redeploy');
+if (!store.persistent) console.warn('[boot] DATA_DIR unset — data will not survive a redeploy');
 
 const client = new Client({
   intents: [
@@ -46,7 +51,6 @@ const client = new Client({
   ],
 });
 client.commands = new Collection();
-client.userRest = new UserRest(() => config.token);
 
 let ready = false;
 let shuttingDown = false;
@@ -74,6 +78,16 @@ client.once(Events.ClientReady, async (c) => {
   startVoiceAwardServices(client);
   startIconCyclerService(client);
   for (const guild of client.guilds.cache.values()) {
+    logEvent(client, guild, 'system', {
+      title: 'Bot started',
+      summary: `The bot started and connected in **${guild.name}**.`,
+      action: 'startup',
+    });
+  }
+  startBackupService(client);
+  startCleanupService(client);
+  startStreakService(client);
+  for (const guild of client.guilds.cache.values()) {
     if (!getGuardConfig(guild.id)?.enabled) continue;
     await initializeGuard(guild).catch((error) => {
       console.error('[guard]', { guildId: guild.id, action: 'startup-snapshot', outcome: 'failed', error: error.message });
@@ -87,16 +101,19 @@ client.once(Events.ClientReady, async (c) => {
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
-      const isOwner = interaction.user.id === OWNER_ID;
-      if (!isOwner && interaction.commandName === 'token') {
-        await interaction.reply({
-          embeds: [makeEmbed(client, { title: 'Owner only', description: 'This command is restricted to the configured bot owner.', accent: colors.error })],
-          ephemeral: true,
-        }).catch(() => {});
-        return;
-      }
       const command = client.commands.get(interaction.commandName);
       if (!command) return;
+      const ADMIN_COMMANDS = ['config', 'setup', 'doctor', 'backup', 'guard', 'icon', 'rep', 'logs'];
+      if (interaction.guild && ADMIN_COMMANDS.includes(interaction.commandName)
+        && logSettings(interaction.guild.id).adminCommandLogging) {
+        const sub = interaction.options.getSubcommand(false);
+        logEvent(client, interaction.guild, 'commands', {
+          title: 'Admin command',
+          summary: `${personLabel(interaction.member ?? interaction.user)} ran **/${interaction.commandName}${sub ? ` ${sub}` : ''}** in **${interaction.guild.name}**.`,
+          action: `/${interaction.commandName}${sub ? ` ${sub}` : ''}`,
+          actor: interaction.member ?? interaction.user,
+        });
+      }
       await command.execute(interaction, client);
       return;
     }
@@ -111,6 +128,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
       } else if (interaction.customId.startsWith('tag:')) {
         const mod = await import('./commands/tag.js');
         await mod.handleTagComponent(interaction, client);
+      } else if (interaction.customId.startsWith('setup:')) {
+        const mod = await import('./commands/setup.js');
+        await mod.handleSetupComponent(interaction, client);
+      } else if (interaction.customId.startsWith('backup:')) {
+        const mod = await import('./commands/backup.js');
+        await mod.handleBackupComponent(interaction, client);
+      } else if (interaction.customId.startsWith('help:')) {
+        const mod = await import('./commands/help.js');
+        await mod.handleHelpComponent(interaction, client);
+      } else if (interaction.customId.startsWith('logs:')) {
+        const mod = await import('./commands/logs.js');
+        await mod.handleLogsComponent(interaction, client);
       }
       return;
     }
@@ -206,6 +235,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 
 client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
   try {
+    recordAuditEntry(entry, guild);
     await handleVoiceAuditEntry(client, entry);
   } catch (error) {
     console.error('[voice-abuse]', { guildId: guild.id, userId: entry.executorId ?? null, action: 'audit-entry', outcome: 'failed', error: error.message });
@@ -265,6 +295,14 @@ async function shutdown(signal) {
   shuttingDown = true;
   ready = false;
   console.log(`[shutdown] ${signal}`);
+  for (const guild of client.guilds.cache.values()) {
+    logEvent(client, guild, 'system', {
+      title: 'Bot shutting down',
+      summary: `The bot is shutting down in **${guild.name}** (${signal}).`,
+      action: 'shutdown',
+    });
+  }
+  flushPendingLogsAndDms();
   health?.close();
   await client.destroy().catch(() => {});
   flushDatabase();
@@ -275,5 +313,25 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('unhandledRejection', (e) => console.error('[unhandled]', e));
 process.on('uncaughtException', (e) => console.error('[uncaught]', e));
+
+client.on(Events.ShardReconnecting, () => {
+  for (const guild of client.guilds.cache.values()) {
+    logEvent(client, guild, 'system', {
+      title: 'Bot reconnecting',
+      summary: `The bot lost its gateway connection and is reconnecting in **${guild.name}**.`,
+      action: 'reconnect',
+      alert: true,
+    });
+  }
+});
+client.on(Events.ShardResume, () => {
+  for (const guild of client.guilds.cache.values()) {
+    logEvent(client, guild, 'system', {
+      title: 'Bot reconnected',
+      summary: `The bot reconnected in **${guild.name}**.`,
+      action: 'reconnected',
+    });
+  }
+});
 
 client.login(BOT_TOKEN);

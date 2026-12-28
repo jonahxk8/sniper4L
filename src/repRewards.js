@@ -15,6 +15,8 @@ import {
 import { BotError } from './errors.js';
 import { buildAdoptionMessage, statusHasVanityCode } from './guildTag.js';
 import { canManageRole } from './permissions.js';
+import { personLabel } from './bleed.js';
+import { logEvent, sendBleedDm } from './logs.js';
 
 const THREE_HOURS = 3 * 60 * 60 * 1000;
 const roleLocks = new Map();
@@ -262,7 +264,14 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity) {
       console.error('[vanity-reward]', { guildId: guild.id, userId: member.id, action: 'announce', outcome: 'failed', error: error.message });
     });
   }
-  await member.send(`Thanks for repping ${guild.name} with its vanity URL. You earned the ${role.name} voice reward.`).catch(() => {});
+  await sendBleedDm(client, member.user, guild, {
+    title: 'Vanity VC',
+    summary: `Thanks for repping **${guild.name}** with its vanity URL. ${personLabel(member)} earned the **${role.name}** voice reward.`,
+  });
+  logEvent(client, guild, 'roles', {
+    title: 'Vanity VC granted',
+    summary: `${personLabel(member)} earned **${role.name}** in **${guild.name}** for repping the vanity URL.`,
+  });
 }
 
 export async function reconcileVanityPresence(client, presence) {

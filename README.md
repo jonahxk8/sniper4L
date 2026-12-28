@@ -6,13 +6,12 @@
 3. Invite it with `bot`, `applications.commands`, and the permissions described below.
 4. Put your user ID in `OWNER_ID`.
 5. `npm install && npm start`
-6. `/token set` only if you use the existing read-only user REST checks.
 
 ## Railway
 1. Add a volume mounted at `/data`.
-2. Variables: `BOT_TOKEN`, `OWNER_ID`, `DATA_DIR=/data`. Optional `USER_TOKEN`.
+2. Variables: `BOT_TOKEN`, `OWNER_ID`, `DATA_DIR=/data`.
 3. Generate a domain so `/health` resolves.
-4. Deploy, then run `/token set` once.
+4. Deploy, then run `/setup` in your server.
 
 ## Server Tags
 
@@ -45,16 +44,15 @@ Limits, honestly: deleted message history cannot be recovered; recreated channel
 Application commands are registered globally. Tag settings, Rep settings, Guard snapshots/allowlists, and voice sessions are keyed by guild ID, so each server is configured independently. Install the same bot in each server and run that server's setup commands there.
 
 ## Notes
-- Mount `/data` on Railway or another persistent volume. SQLite and legacy token/config files are stored there.
+- Mount `/data` on Railway or another persistent volume. SQLite, icons, and backups are stored there.
 - SQLite runs through a WebAssembly build, so Railway install does not require Python or a native compiler.
 - A bot cannot set/change Server Tags or make members wear them. Vanity Guard can restore a saved vanity URL when supported by Discord's API and the bot's permissions.
 - Required gateway intents: Guilds, Server Members, Guild Voice States, Guild Moderation, Guild Presences, Guild Messages, Message Content, Guild Expressions, and Guild Webhooks. Server Members, Guild Presences, and Message Content are privileged and must be enabled in the Developer Portal before deploying, or Discord refuses the login.
 - Required permissions depend on enabled features: Manage Server, Manage Roles, Manage Channels, View Audit Log, Manage Expressions, Manage Webhooks, and Mute/Deafen/Move Members for voice rewards and abuse rollback.
-- The optional `USER_TOKEN` is retained only for existing read-only REST checks; it is not used to change vanity URLs, tags, or server settings.
 
 ## Simple setup
 
-Run **`/config`** and pick a category — Server Tag, Rep / Personal Roles, Voice Rewards, Guard, Icon Cycler. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
+Run **`/setup`** first (pick a log channel, tap Done), then **`/config`** and pick a category — Server Tag, Rep / Personal Roles, Voice Rewards, Guard, Icon Cycler, Logs. `/doctor` checks permissions, hierarchy, audit-log access, storage, and config, and tells you exactly what to fix. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
 
 ## Personal rep roles (`,rr`)
 
@@ -85,3 +83,34 @@ Admins (Manage Server) save images/GIFs and the bot cycles them as the server ic
 - `/icon start`, `/icon stop`, `/icon next`, `/icon status` (also in `/config` → Icon Cycler)
 
 Files are stored byte-for-byte under `DATA_DIR/icons/` — never re-encoded — so animated and transparent GIFs stay animated and transparent. The schedule (next run time) is stored in the database and survives restarts; Discord rate limits/errors back off instead of crash-looping. Animated server icons need a level-1 boosted server; without it Discord may reject GIF icons. The guard baseline follows the cycler, so the guard never reverts the bot's own icon changes.
+
+
+## Phase 2: setup, doctor, backups, help
+- `/setup` — one wizard: log channel, toggles for Tag / Rep+Personal / Voice / Guard / Icon, Done. Guard baseline is only saved after an explicit confirm. Safe to re-run.
+- `/doctor` — admin health check (also a button in `/config`): missing permissions by name, role hierarchy, audit-log access actually tested, DB/`DATA_DIR` persistence, config completeness, icon files, guard baseline. Message Content intent cannot be detected directly — if `,rr` replies, it is on.
+- `/backup create|list|restore|export|import` — owner-only. Daily scheduled backups under `DATA_DIR/backups` (keeps 10) with DB + icons + config; restore takes a pre-restore snapshot first and asks to confirm. Export is a JSON file with no secrets; import validates it, confirms, and only keeps role/channel IDs that exist in the target server, so setups clone cleanly.
+- `/help` and `,help` — bleed-style category menu. Admin categories only show to admins.
+- User arguments everywhere accept @mention, user ID, username, display name, or server nickname (case-insensitive); ambiguous names get a pick-list instead of a guess. People are shown as **Display Name** (@username), never a raw ID alone.
+
+## Guard: trusted bots, dry run, panic, bleed alerts
+Guard DMs and log embeds are bleed-style: dark embed, ⚠️ title, divider, quoted summary naming the server, actor, target, and exactly what the bot did, plus how to allowlist if it was legit. Bursts are deduped/aggregated into one embed instead of a DM per channel.
+- **Trusted bots** (`/guard trusted add <bot>`, or `/config` → Guard): ticket bots and similar apps whose channel/role changes are accepted and update the baseline instead of being reverted.
+- **Dry run** (`/guard dry-run`): logs/DMs what *would* have been reverted, changes nothing, baseline untouched.
+- **Panic** (`/guard panic`, `/guard panic-off`): snapshots current state, restores the baseline now, and for 60 minutes only the server owner + configured `OWNER_ID` may change guarded settings (allowlist and trusted bots are suspended). Reversible with panic-off.
+- Unverified actors: audit entries are matched by target + action + tight time window with retries; if still unverified, the change is reverted and the alert says what was reverted.
+
+## Logs — everything is logged
+Every subsystem logs through one central logger: guard detections/reverts/dry-run, allowlist/trusted-bot changes, config changes (who changed what), setup/doctor/backup/restore/import/export, tag adopt/drop/sync, rep/personal role create/edit/share/claim/remove/expire/cleanup, milestone/tier grants, voice Top 10/Vanity grants/removals/abuse suspensions, icon add/remove/cycle/pause/errors, admin command usage (toggleable), errors with error IDs, startup/shutdown/reconnect, and permission failures.
+- **Audit trail:** every event is stored in the `bot_logs` DB table (guild, category, action, actor, target, details, timestamp) even if no log channel is set or a channel send fails. View it with `/logs view [category] [page]` (admin/owner, paginated, category filter).
+- **Log channel:** `/config` → Logs (Antinuke-style panel): pick the channel, toggle categories — guard, roles, icon, milestones, backup, doctor, tag, config, setup, voice, errors, system, commands — all on by default. Toggles control channel posting; the DB audit trail keeps everything. Bursts dedupe/aggregate; transient send failures retry.
+- Actors/targets show as **Display Name** (@username); server name is bold; the action taken is stated plainly. Secrets, tokens, message content, and DMs are never logged (secret-looking values are redacted). DB logs prune after a configurable retention (default 90 days) in the cleanup sweep. `/doctor` and `/config` surface it when no log channel is set.
+
+## Streaks, tiers, milestones
+Tag wearing time is tracked (current streak + total days). `/tag leaderboard` shows current-streak and weekly top reppers. Milestone roles at 7/30/90 days (auto-created or admin-assigned, `/config` → Rep toggles). Rep tiers by streak — Bronze (0d), Silver (7d), Gold (30d), Diamond (90d) — gate personal-role hoist/icon/share slots; existing personal-role owners are grandfathered and keep every perk they had. Dropping the tag sends one welcome-back DM: the Rep/personal role expires in 3 hours and re-adding the tag keeps it (toggle/template in config settings).
+Personal-role anti-abuse: staff-impersonating names blocked (plus a configurable blocklist), mentionable off by default, cooldowns on rename/color/share edits. Orphan cleanup runs on a schedule and on member-leave: personal roles of members who left or dropped past grace, stale shares, and deleted-role rows are cleaned — only roles the bot created/tracks are ever deleted.
+
+## Removed: user token
+`/token` and all user-token storage were removed. Any legacy `token.txt` is deleted on boot and token tables are dropped; other data is untouched. The bot only ever uses its own bot token.
+
+## CI
+`.github/workflows/ci.yml` runs `npm ci`, lint, and tests on push/PR (takes effect once pushed). Direct dependencies are pinned exactly; `dotenv` is on v18.

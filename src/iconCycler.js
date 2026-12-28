@@ -8,6 +8,7 @@ import {
 import { BotError } from './errors.js';
 import { dataDirPath } from './store.js';
 import { markBotAction } from './botActions.js';
+import { logEvent } from './logs.js';
 
 export const MIN_INTERVAL_MINUTES = 5;
 export const MAX_ICON_BYTES = 8 * 1024 * 1024;
@@ -151,6 +152,11 @@ export async function applyNextIcon(guild) {
     guard.snapshot.guild.iconUrl = guild.iconURL({ extension: guild.icon?.startsWith('a_') ? 'gif' : 'png', size: 1024 });
     upsertGuardConfig(guild.id, { snapshot: guard.snapshot });
   }
+  logEvent(guild.client, guild, 'icon', {
+    title: 'Server icon changed',
+    summary: `The server icon in **${guild.name}** cycled to **${image.name}**.`,
+    fields: [{ name: 'Icon', value: image.name, inline: true }, { name: 'Interval', value: `${interval} minutes`, inline: true }],
+  });
   return image;
 }
 
@@ -181,6 +187,10 @@ export function startIconCyclerService(client) {
         const backoff = retryAfter > 0 ? retryAfter * 1000 : 5 * 60_000;
         upsertIconConfig(guild.id, { next_run_at: Date.now() + Math.max(backoff, MIN_INTERVAL_MINUTES * 60_000) });
         console.error('[icon-cycler]', { guildId: guild.id, action: 'apply', outcome: 'failed', error: error.message });
+        logEvent(guild.client, guild, 'icon', {
+          title: 'Icon cycler error', alert: true, action: 'icon-error',
+          summary: `The icon cycler failed in **${guild.name}** and backed off. ${error.message}`,
+        });
       }
     }
   };

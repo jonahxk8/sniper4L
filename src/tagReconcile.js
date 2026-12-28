@@ -1,5 +1,10 @@
 import { Collection } from 'discord.js';
-import { getTagConfig, getTagMember, upsertTagConfig, upsertTagMember } from './database.js';
+import { db, getTagConfig, getTagMember, upsertTagConfig, upsertTagMember } from './database.js';
+import { personLabel } from './bleed.js';
+import { logEvent } from './logs.js';
+import {
+  recordAdoption, recordDrop, removeMilestoneRoles, sendWelcomeBackDm, streakDays,
+} from './streaks.js';
 import { badgeName, buildAdoptionMessage, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
@@ -92,6 +97,7 @@ async function reconcileMember(client, guild, member) {
     if (adopted) {
       wearingSince = Date.now();
       changed = true;
+      recordAdoption(guild.id, member.id, wearingSince);
       try {
         await reconcileTagRepRole(guild, fresh, 'adopted');
         await restorePersonalRole(guild, fresh).catch((error) => {
@@ -136,29 +142,39 @@ async function reconcileMember(client, guild, member) {
         }
       }
       if (config.log_adopt_drop) {
-        await sendLog(guild, config, makeEmbed(client, {
+        logEvent(client, guild, 'tag', {
           title: 'Server tag adopted',
-          description: `<@${member.id}> adopted this server's tag.`,
-          accent: parseEmbedColor(parsed.primary, tagAccent(config)),
+          summary: `${personLabel(fresh)} adopted the **${guild.name}** tag${primary.tag ? ` (**${primary.tag}**)` : ''}.`,
           fields: [
-            { name: 'Member', value: `<@${member.id}>`, inline: true },
+            { name: 'Member', value: `${personLabel(fresh)}\n<@${member.id}>`, inline: true },
             { name: 'Tag', value: primary.tag ?? 'Unknown', inline: true },
             { name: 'Badge', value: badgeName(parsed.badgeType), inline: true },
           ],
-          footer: 'Guild Tag',
-        }));
+        });
       }
     }
 
     const dropped = transition === 'dropped';
     if (dropped) {
       changed = true;
+      const dropAt = Date.now();
+      const endedStreakDays = streakDays(previous, dropAt);
+      // Fold the finished session into total_wearing_ms before the final
+      // upsert clears wearing_state (upsert preserves the streak columns).
+      recordDrop(guild.id, member.id, dropAt);
       try {
         await reconcileTagRepRole(guild, fresh, 'dropped');
         schedulePersonalRemoval(guild.id, member.id);
       } catch (error) {
         console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'schedule-removal', outcome: 'failed', error: error.message });
       }
+      await removeMilestoneRoles(client, guild, fresh).catch((error) => {
+        console.error('[milestones]', { guildId: guild.id, userId: member.id, action: 'remove-on-drop', outcome: 'failed', error: error.message });
+      });
+      // Once per drop, bleed style; silently skipped if DMs are closed.
+      await sendWelcomeBackDm(client, guild, fresh, {
+        tag: previous?.tag ?? config.observed_tag ?? null, now: dropAt, dropAt,
+      }).catch(() => false);
       if (config.remove_on_drop && config.reward_role_id && rewardGrantedByBot) {
         const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);
         const check = canManageRole(guild, role);
@@ -173,17 +189,19 @@ async function reconcileMember(client, guild, member) {
       }
       if (config.log_adopt_drop) {
         const reason = state === 'removed' ? 'removed their tag' : 'switched to another server tag';
-        await sendLog(guild, config, makeEmbed(client, {
+        logEvent(client, guild, 'tag', {
           title: 'Server tag dropped',
-          description: `<@${member.id}> ${reason}.`,
-          accent: parseEmbedColor(config.observed_primary, parseEmbedColor(config.embed_color)),
-          fields: [{ name: 'Member', value: `<@${member.id}>`, inline: true }, { name: 'Previous state', value: 'Wearing', inline: true }],
-          footer: 'Guild Tag',
-        }));
+          summary: `${personLabel(fresh)} ${reason} in **${guild.name}**, ending a ${endedStreakDays}d streak. Their rep roles expire in 3 hours unless they re-adopt.`,
+          fields: [
+            { name: 'Member', value: `${personLabel(fresh)}\n<@${member.id}>`, inline: true },
+            { name: 'Streak ended', value: `${endedStreakDays}d`, inline: true },
+          ],
+        });
       }
       wearingSince = null;
     }
 
+    if (state === 'wearing' && !wearingSince) wearingSince = Date.now();
     upsertTagMember(guild.id, member.id, {
       identityGuildId: primary.identityGuildId,
       tag: primary.tag,
@@ -195,6 +213,12 @@ async function reconcileMember(client, guild, member) {
       wearingSince,
       rewardGrantedByBot,
     });
+    if (state !== 'wearing') {
+      // upsertTagMember cannot clear wearing_since (null falls back to the
+      // stored value), so clear the finished session directly.
+      db.prepare('UPDATE guild_tag_member SET wearing_since = NULL WHERE guild_id = ? AND user_id = ?')
+        .run(guild.id, member.id);
+    }
     return { state, changed };
   } finally {
     release();

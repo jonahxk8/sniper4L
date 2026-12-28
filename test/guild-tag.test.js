@@ -17,7 +17,6 @@ import {
 import { normalizeHex, makeEmbed } from '../src/ui.js';
 import { mapError, BotError } from '../src/errors.js';
 import { ownsTagPanel } from '../src/panel.js';
-import { ApiError, getRetryAfterMs, UserRest } from '../src/rest.js';
 
 test('badge table covers types 0 through 40 and unknowns degrade', () => {
   assert.equal(Object.keys(BADGE_NAMES).length, 41);
@@ -140,37 +139,6 @@ test('tag member database tracks bot grant source', async () => {
     rewardGrantedByBot: true,
   });
 
-  test('read-only REST honors retry delays and rejects mutations', async () => {
-    const headers = new Headers({ 'retry-after': '0.5', 'x-ratelimit-reset-after': '0.75' });
-    assert.equal(getRetryAfterMs(headers, { retry_after: 0.25 }), 750);
-    assert.equal(getRetryAfterMs(new Headers({ 'retry-after': '0' }), {}), 0);
-
-    const originalFetch = globalThis.fetch;
-    let calls = 0;
-    globalThis.fetch = async () => {
-      calls++;
-      if (calls > 1) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
-      return new Response(JSON.stringify({ retry_after: 0.01, global: true }), {
-        status: 429,
-        headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
-      });
-
-    };
-    try {
-      const rest = new UserRest(() => 'test-token');
-      assert.equal(typeof rest.setVanity, 'undefined');
-      await rest.getInvite('sample');
-      assert.equal(calls, 2);
-      await assert.rejects(rest.request('PATCH', '/guilds/100/vanity-url', { body: { code: 'sample' } }), (error) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 405);
-        return true;
-      });
-      assert.equal(calls, 2);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
   assert.equal(database.getTagMember('100', '200').reward_granted_by_bot, 1);
   database.upsertTagMember('100', '200', {
     wearingState: 'removed',

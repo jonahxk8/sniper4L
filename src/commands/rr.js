@@ -4,8 +4,11 @@ import { BotError } from '../errors.js';
 import { personalEmbed, shareEmbed } from '../prefixCommands.js';
 import {
   assertEligible, claimSharedRole, closeShare, deleteOwnPersonalRole, editPersonalRole,
-  ensurePersonalRole, openShare, personalConfig, resetPersonalRole, unclaimSharedRole,
+  ensurePersonalRole, openShare, personalConfig, resetPersonalRole, shareWithMember,
+  unclaimSharedRole,
 } from '../personalRoles.js';
+import { bleedEmbed, labelForId, personLabel } from '../bleed.js';
+import { tierForMember } from '../streaks.js';
 import { checkManageGuild } from '../permissions.js';
 import { colors, makeEmbed } from '../ui.js';
 
@@ -15,9 +18,9 @@ export const data = new SlashCommandBuilder()
   .setDescription('Your personal rep role (also works as ,rr)')
   .addSubcommand((s) => s.setName('view').setDescription('View your personal rep role'))
   .addSubcommand((s) => s.setName('create').setDescription('Create your personal rep role')
-    .addStringOption((o) => o.setName('name').setDescription('Role name').setMaxLength(100)))
+    .addStringOption((o) => o.setName('name').setDescription('Role name (2-50 characters)').setMaxLength(50)))
   .addSubcommand((s) => s.setName('name').setDescription('Rename your role')
-    .addStringOption((o) => o.setName('name').setDescription('Role name').setRequired(true).setMaxLength(100)))
+    .addStringOption((o) => o.setName('name').setDescription('Role name (2-50 characters)').setRequired(true).setMaxLength(50)))
   .addSubcommand((s) => s.setName('color').setDescription('Set your role color')
     .addStringOption((o) => o.setName('color').setDescription('#RRGGBB or clear').setRequired(true).setMaxLength(7)))
   .addSubcommand((s) => s.setName('hoist').setDescription('Show your role separately in the member list')
@@ -26,7 +29,8 @@ export const data = new SlashCommandBuilder()
     .addBooleanOption(bool('enabled', 'Mentionable on or off')))
   .addSubcommand((s) => s.setName('icon').setDescription('Set a role icon (emoji or image URL, or clear)')
     .addStringOption((o) => o.setName('icon').setDescription('Unicode emoji, https image URL, or clear').setRequired(true).setMaxLength(500)))
-  .addSubcommand((s) => s.setName('share').setDescription('Share your role with claim buttons'))
+  .addSubcommand((s) => s.setName('share').setDescription('Share your role with claim buttons, or directly with someone')
+    .addUserOption((o) => o.setName('user').setDescription('Share directly with this member (blank = claim buttons)')))
   .addSubcommand((s) => s.setName('unshare').setDescription('Stop sharing, or remove one holder')
     .addUserOption((o) => o.setName('user').setDescription('Holder to remove (blank = everyone)')))
   .addSubcommand((s) => s.setName('shares').setDescription('List who has your shared role'))
@@ -86,17 +90,51 @@ export async function execute(interaction, client) {
   }
   if (sub === 'shares') {
     const shares = listPersonalShares(guild.id, member.id);
-    return interaction.reply({ ephemeral: true, embeds: [makeEmbed(client, {
-      title: 'Who has your shared role',
-      description: shares.length ? shares.map((s) => `<@${s.user_id}>`).join('\n') : 'Nobody yet. Run /rr share to post a claim button.',
-      accent: colors.info, footer: guild.name,
-    })] });
+    const names = await Promise.all(shares.map((s) => labelForId(client, guild, s.user_id)));
+    return interaction.reply({
+      ephemeral: true,
+      allowedMentions: { parse: [] },
+      embeds: [bleedEmbed(client, {
+        title: 'Who has your shared role',
+        summary: shares.length
+          ? `${personLabel(member)}'s shared role in **${guild.name}** is held by:`
+          : `Nobody holds ${personLabel(member)}'s shared role in **${guild.name}** yet. Run /rr share to post a claim button, or /rr share user: to add someone directly.`,
+        fields: shares.length
+          ? [{ name: 'Holders', value: names.map((name) => `• ${name}`).join('\n').slice(0, 1024), inline: false }]
+          : [],
+        footer: guild.name,
+      })],
+    });
   }
 
   await interaction.deferReply({ ephemeral: sub !== 'share' });
   if (sub === 'share') {
+    const targetUser = interaction.options.getUser('user');
+    if (targetUser) {
+      const target = await guild.members.fetch(targetUser.id).catch(() => null);
+      if (!target) throw new BotError('NOT_FOUND', `${personLabel(targetUser)} is not a member of this server.`);
+      const { role, shares, alreadyHolder } = await shareWithMember(guild, member, target);
+      const tier = tierForMember(guild.id, member.id);
+      await interaction.editReply({
+        allowedMentions: { parse: [] },
+        embeds: [bleedEmbed(client, {
+          title: alreadyHolder ? 'Already shared' : 'Role shared',
+          summary: alreadyHolder
+            ? `${personLabel(target)} already holds ${personLabel(member)}'s personal rep role <@&${role.id}> in **${guild.name}**.`
+            : `${personLabel(member)} shared their personal rep role <@&${role.id}> with ${personLabel(target)} in **${guild.name}**.`,
+          accent: role.color || colors.success,
+          fields: [
+            { name: 'Shared with', value: personLabel(target), inline: true },
+            { name: 'Holders', value: `${shares.length}/${tier.perks.shareSlots}`, inline: true },
+            { name: 'Rep tier', value: `${tier.name} · ${tier.days}d streak`, inline: true },
+          ],
+          footer: guild.name,
+        })],
+      });
+      return;
+    }
     const { role, shares } = await openShare(guild, member);
-    await interaction.editReply(shareEmbed(client, guild, member, role, shares));
+    await interaction.editReply({ allowedMentions: { parse: [] }, ...shareEmbed(client, guild, member, role, shares) });
     return;
   }
   let role = null;
@@ -122,20 +160,32 @@ export async function execute(interaction, client) {
     ({ role } = await editPersonalRole(guild, member, patch));
   } else if (sub === 'unshare') {
     const target = interaction.options.getUser('user');
+    const targetMember = target
+      ? guild.members.cache.get(target.id) ?? await guild.members.fetch(target.id).catch(() => null)
+      : null;
     await closeShare(guild, member, target?.id ?? null);
-    return interaction.editReply({ embeds: [makeEmbed(client, {
-      title: 'Sharing updated',
-      description: target ? `Removed <@${target.id}> from your shared role.` : 'Your role is no longer shared; holders had it removed.',
-      accent: colors.success, footer: guild.name,
-    })] });
+    return interaction.editReply({
+      allowedMentions: { parse: [] },
+      embeds: [bleedEmbed(client, {
+        title: 'Sharing updated',
+        summary: target
+          ? `${personLabel(member)} removed ${personLabel(targetMember ?? target)} from their shared role in **${guild.name}**.`
+          : `${personLabel(member)}'s role is no longer shared in **${guild.name}**; holders had it removed.`,
+        accent: colors.success, footer: guild.name,
+      })],
+    });
   } else if (sub === 'reset') {
     ({ role } = await resetPersonalRole(guild, member));
   } else if (sub === 'delete') {
     await deleteOwnPersonalRole(guild, member);
-    return interaction.editReply({ embeds: [makeEmbed(client, {
-      title: 'Personal role deleted', description: 'Your personal rep role and its shares were removed.',
-      accent: colors.warning, footer: guild.name,
-    })] });
+    return interaction.editReply({
+      allowedMentions: { parse: [] },
+      embeds: [bleedEmbed(client, {
+        title: 'Personal role deleted',
+        summary: `${personLabel(member)}'s personal rep role and its shares were removed in **${guild.name}**.`,
+        accent: colors.warning, footer: guild.name,
+      })],
+    });
   }
   return interaction.editReply({
     embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)],
@@ -149,15 +199,26 @@ export async function handleShareButton(interaction, client) {
     throw new BotError('MISSING_PERMISSION', 'The bot needs Manage Roles to assign shared roles.');
   }
   await interaction.deferReply({ ephemeral: true });
+  const ownerLabel = await labelForId(client, interaction.guild, ownerId);
   if (action === 'claim') {
     const role = await claimSharedRole(interaction.guild, ownerId, interaction.member);
-    await interaction.editReply({ embeds: [makeEmbed(client, {
-      title: 'Role claimed', description: `You now have <@&${role.id}>.`, accent: colors.success, footer: interaction.guild.name,
-    })] });
+    await interaction.editReply({
+      allowedMentions: { parse: [] },
+      embeds: [bleedEmbed(client, {
+        title: 'Role claimed',
+        summary: `${personLabel(interaction.member)} now holds ${ownerLabel}'s shared personal rep role <@&${role.id}> in **${interaction.guild.name}**.`,
+        accent: colors.success, footer: interaction.guild.name,
+      })],
+    });
   } else {
     await unclaimSharedRole(interaction.guild, ownerId, interaction.member);
-    await interaction.editReply({ embeds: [makeEmbed(client, {
-      title: 'Role removed', description: 'The shared role was removed from you.', accent: colors.info, footer: interaction.guild.name,
-    })] });
+    await interaction.editReply({
+      allowedMentions: { parse: [] },
+      embeds: [bleedEmbed(client, {
+        title: 'Role removed',
+        summary: `${personLabel(interaction.member)} removed ${ownerLabel}'s shared personal rep role in **${interaction.guild.name}**.`,
+        accent: colors.info, footer: interaction.guild.name,
+      })],
+    });
   }
 }

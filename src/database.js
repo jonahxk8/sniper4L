@@ -8,7 +8,8 @@ fs.mkdirSync(dataDirPath, { recursive: true });
 const databaseFile = path.join(dataDirPath, 'bot.sqlite');
 const SQL = await initSqlJs();
 const existingFile = fs.existsSync(databaseFile) ? fs.readFileSync(databaseFile) : null;
-const sqlite = existingFile ? new SQL.Database(existingFile) : new SQL.Database();
+let sqlite = existingFile ? new SQL.Database(existingFile) : new SQL.Database();
+export const databaseFilePath = databaseFile;
 let dirty = false;
 let persistTimer = null;
 
@@ -302,6 +303,34 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_voice_intervals_guild_time ON voice_intervals(guild_id, started_at, ended_at);
   CREATE INDEX IF NOT EXISTS idx_voice_awards_guild_period ON voice_awards(guild_id, period_type, period_key);
+  CREATE TABLE IF NOT EXISTS guild_settings (
+    guild_id TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, PRIMARY KEY (guild_id, key)
+  );
+  CREATE TABLE IF NOT EXISTS personal_role_cooldowns (
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, action TEXT NOT NULL,
+    last_at INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id, action)
+  );
+  CREATE TABLE IF NOT EXISTS bot_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT,
+    category TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor_id TEXT,
+    actor_label TEXT,
+    target_id TEXT,
+    target_label TEXT,
+    summary TEXT NOT NULL,
+    details_json TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_bot_logs_guild_time ON bot_logs(guild_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_bot_logs_guild_category ON bot_logs(guild_id, category, created_at);
+  CREATE TABLE IF NOT EXISTS milestone_grants (
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, milestone_days INTEGER NOT NULL,
+    role_id TEXT, granted_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, milestone_days)
+  );
 `);
 
 const guildColumns = db.prepare('PRAGMA table_info(guild_tag_member)').all();
@@ -350,6 +379,19 @@ if (!voiceSessionColumns.has('last_seen_at')) {
 
 const guardColumns = new Set(db.prepare('PRAGMA table_info(guard_config)').all().map((column) => column.name));
 if (!guardColumns.has('snapshot_json')) db.exec('ALTER TABLE guard_config ADD COLUMN snapshot_json TEXT');
+const tagMemberColumns = new Set(db.prepare('PRAGMA table_info(guild_tag_member)').all().map((c) => c.name));
+for (const [col, def] of Object.entries({
+  total_wearing_ms: 'INTEGER NOT NULL DEFAULT 0',
+  last_drop_at: 'INTEGER',
+  welcome_dm_drop_at: 'INTEGER',
+})) if (!tagMemberColumns.has(col)) db.exec(`ALTER TABLE guild_tag_member ADD COLUMN ${col} ${def}`);
+const personalColumns = new Set(db.prepare('PRAGMA table_info(personal_roles)').all().map((c) => c.name));
+if (!personalColumns.has('grandfathered')) {
+  db.exec('ALTER TABLE personal_roles ADD COLUMN grandfathered INTEGER NOT NULL DEFAULT 0');
+  db.exec('UPDATE personal_roles SET grandfathered = 1');
+}
+db.exec('DROP TABLE IF EXISTS user_token');
+db.exec('DROP TABLE IF EXISTS user_tokens');
 
 export function getTagConfig(guildId) {
   return db.prepare('SELECT * FROM guild_tag_config WHERE guild_id = ?').get(guildId) ?? null;
@@ -696,7 +738,7 @@ export function updateVoiceAward(guildId, periodType, periodKey, awards) {
 // --- Personal rep roles (additive) ---
 const PERSONAL_CONFIG_DEFAULTS = Object.freeze({
   enabled: 1, anchor_role_id: null, allow_hoist: 1,
-  allow_mentionable: 1, allow_icon: 1, max_shares: 10,
+  allow_mentionable: 0, allow_icon: 1, max_shares: 10,
 });
 export function getPersonalRoleConfig(guildId) {
   return db.prepare('SELECT * FROM personal_role_config WHERE guild_id = ?').get(guildId) ?? null;
@@ -817,4 +859,104 @@ export function deleteIconImage(guildId, id) {
 }
 export function clearIconImages(guildId) {
   db.prepare('DELETE FROM icon_images WHERE guild_id = ?').run(guildId);
+}
+
+// --- Phase 2: generic per-guild settings + helpers ---
+export function getGuildSetting(guildId, key, fallback = null) {
+  const row = db.prepare('SELECT value_json FROM guild_settings WHERE guild_id = ? AND key = ?').get(guildId, key);
+  if (!row) return fallback;
+  try { return JSON.parse(row.value_json); } catch { return fallback; }
+}
+export function setGuildSetting(guildId, key, value) {
+  db.prepare(`INSERT INTO guild_settings (guild_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`)
+    .run(guildId, key, JSON.stringify(value), Date.now());
+  return value;
+}
+export function listGuildSettings(guildId) {
+  const out = {};
+  for (const row of db.prepare('SELECT key, value_json FROM guild_settings WHERE guild_id = ?').all(guildId)) {
+    try { out[row.key] = JSON.parse(row.value_json); } catch {}
+  }
+  return out;
+}
+export function listTagMembers(guildId) {
+  return db.prepare('SELECT * FROM guild_tag_member WHERE guild_id = ?').all(guildId);
+}
+export function listAllPersonalRoles() {
+  return db.prepare('SELECT * FROM personal_roles').all();
+}
+export function listAllPersonalShares(guildId = null) {
+  return guildId
+    ? db.prepare('SELECT * FROM personal_role_shares WHERE guild_id = ?').all(guildId)
+    : db.prepare('SELECT * FROM personal_role_shares').all();
+}
+export function deleteSharesForUser(guildId, userId) {
+  return db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND user_id = ?').run(guildId, userId).changes;
+}
+export function getCooldown(guildId, userId, action) {
+  return db.prepare('SELECT last_at FROM personal_role_cooldowns WHERE guild_id = ? AND user_id = ? AND action = ?')
+    .get(guildId, userId, action)?.last_at ?? null;
+}
+export function setCooldown(guildId, userId, action, at = Date.now()) {
+  db.prepare(`INSERT INTO personal_role_cooldowns (guild_id, user_id, action, last_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id, action) DO UPDATE SET last_at=excluded.last_at`).run(guildId, userId, action, at);
+}
+export function getMilestoneGrant(guildId, userId, days) {
+  return db.prepare('SELECT * FROM milestone_grants WHERE guild_id = ? AND user_id = ? AND milestone_days = ?')
+    .get(guildId, userId, days) ?? null;
+}
+export function setMilestoneGrant(guildId, userId, days, roleId) {
+  db.prepare(`INSERT INTO milestone_grants (guild_id, user_id, milestone_days, role_id, granted_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id, milestone_days) DO UPDATE SET role_id=excluded.role_id, granted_at=excluded.granted_at`)
+    .run(guildId, userId, days, roleId ?? null, Date.now());
+}
+export function deleteMilestoneGrant(guildId, userId, days) {
+  db.prepare('DELETE FROM milestone_grants WHERE guild_id = ? AND user_id = ? AND milestone_days = ?').run(guildId, userId, days);
+}
+export function listMilestoneGrants(guildId, userId = null) {
+  return userId
+    ? db.prepare('SELECT * FROM milestone_grants WHERE guild_id = ? AND user_id = ?').all(guildId, userId)
+    : db.prepare('SELECT * FROM milestone_grants WHERE guild_id = ?').all(guildId);
+}
+export function exportDatabaseBytes() {
+  flushDatabase();
+  return Buffer.from(sqlite.export());
+}
+export function replaceDatabaseBytes(bytes) {
+  const header = Buffer.from(bytes).subarray(0, 16).toString('utf8');
+  if (!header.startsWith('SQLite format 3')) throw new Error('That backup is not a SQLite database.');
+  const candidate = new SQL.Database(new Uint8Array(bytes));
+  try {
+    const tables = candidate.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='guild_tag_config'");
+    if (!tables.length || !tables[0].values.length) throw new Error('That backup does not look like a bot database.');
+  } finally { candidate.close(); }
+  const previous = sqlite;
+  sqlite = new SQL.Database(new Uint8Array(bytes));
+  try { previous.close(); } catch {}
+  dirty = true;
+  flushDatabase();
+}
+
+export function insertBotLog({ guildId = null, category, action, actorId = null, actorLabel = null,
+  targetId = null, targetLabel = null, summary, details = null, createdAt = Date.now() }) {
+  db.prepare(`INSERT INTO bot_logs (guild_id, category, action, actor_id, actor_label, target_id, target_label, summary, details_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(guildId, category, action, actorId, actorLabel, targetId, targetLabel, summary,
+      details ? JSON.stringify(details) : null, createdAt);
+  return db.prepare('SELECT last_insert_rowid() AS id').get().id;
+}
+export function listBotLogs(guildId, { category = null, limit = 10, offset = 0 } = {}) {
+  const where = category ? 'guild_id = ? AND category = ?' : 'guild_id = ?';
+  const args = category ? [guildId, category] : [guildId];
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM bot_logs WHERE ${where}`).get(...args).n;
+  const rows = db.prepare(`SELECT * FROM bot_logs WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(...args, Math.min(50, Math.max(1, limit)), Math.max(0, offset));
+  return { rows, total };
+}
+export function pruneBotLogs(olderThanMs, now = Date.now()) {
+  return db.prepare('DELETE FROM bot_logs WHERE created_at < ?').run(now - olderThanMs).changes;
+}
+export function countBotLogs(guildId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM bot_logs WHERE guild_id = ?').get(guildId).n;
 }

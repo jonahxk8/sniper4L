@@ -1,6 +1,8 @@
 import { AuditLogEvent } from 'discord.js';
 import { getRepConfig, suspendRepRole } from './database.js';
 import { removeRoleForAbuse } from './repRewards.js';
+import { labelForId, personLabel } from './bleed.js';
+import { logEvent, queueBleedDm } from './logs.js';
 
 const OWNER_ID = process.env.OWNER_ID;
 const actionsByActor = new Map();
@@ -36,14 +38,20 @@ async function restoreAction(guild, action) {
 
 async function notifyOwner(client, guild, actorId, count, threshold, removedKinds, preservedKinds) {
   if (!OWNER_ID) return;
-  const owner = await client.users.fetch(OWNER_ID).catch((error) => {
-    log(guild.id, actorId, 'failed', { action: 'notify-owner', error: error.message });
-    return null;
+  const owner = await client.users.fetch(OWNER_ID).catch(() => null);
+  const actor = await labelForId(client, guild, actorId);
+  const summary = `The voice abuse guard hit its threshold in **${guild.name}**. ${actor} took ${count} moderation actions. Removed bot-granted role(s): ${removedKinds.join(', ') || 'none'}. Reverted matching mute/deafen changes where possible.`;
+  const fields = [
+    { name: 'Actor', value: actor, inline: true },
+    { name: 'Action taken', value: `Removed: ${removedKinds.join(', ') || 'none'}; preserved (not bot-granted): ${preservedKinds.join(', ') || 'none'}`, inline: false },
+    { name: 'Note', value: 'Discord does not let bots undo a disconnect.', inline: false },
+  ];
+  if (owner) queueBleedDm(client, owner, guild, { title: 'Voice Abuse Antinuke', summary, fields, alert: true });
+  logEvent(client, guild, 'guard', { title: 'Voice Abuse Antinuke', summary, fields, alert: true });
+  logEvent(client, guild, 'voice', {
+    title: 'Voice abuse suspension', summary, fields, alert: true,
+    action: 'voice-abuse-suspend', actorId,
   });
-  if (owner) {
-    await owner.send(`[${guild.name}] The voice abuse guard hit its threshold for <@${actorId}> after ${count} moderation actions. Removed bot-granted role(s): ${removedKinds.join(', ') || 'none'}; preserved roles not granted by the bot: ${preservedKinds.join(', ') || 'none'}. Reverted matching mute/deafen changes where possible; a disconnect cannot be undone by Discord.`)
-      .catch((error) => log(guild.id, actorId, 'failed', { action: 'notify-owner', error: error.message }));
-  }
 }
 
 export async function handleVoiceAuditEntry(client, entry) {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { colors, makeEmbed } from './ui.js';
+import { personLabel } from './bleed.js';
 
 export class BotError extends Error {
   constructor(code, message) {
@@ -29,6 +30,17 @@ export async function acknowledgeError(interaction, client, error, context = {})
       action: context.action ?? 'interaction',
       outcome: 'failed',
       error: error?.message ?? 'Unknown error',
+    });
+  }
+  if (interaction.guild) {
+    const { logEvent } = await import('./logs.js').catch(() => ({}));
+    logEvent?.(client, interaction.guild, 'errors', {
+      title: mapped?.title ?? 'Error',
+      summary: `An error occurred in **${interaction.guild.name}** during **${context.action ?? 'interaction'}** for ${personLabel(interaction.member ?? interaction.user)}. Error ID **${errorId}**.`,
+      action: context.action ?? 'interaction',
+      actor: interaction.member ?? interaction.user,
+      details: { errorId, code: error?.code ?? null, message: mapped?.message ?? error?.message ?? 'Unknown' },
+      alert: !mapped,
     });
   }
   if (error?.code === 10062 || error?.code === 40060) return;

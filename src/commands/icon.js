@@ -8,6 +8,8 @@ import {
 import { upsertIconConfig } from '../database.js';
 import { checkManageGuild } from '../permissions.js';
 import { colors, makeEmbed } from '../ui.js';
+import { personLabel } from '../bleed.js';
+import { logEvent } from '../logs.js';
 
 export const data = new SlashCommandBuilder()
   .setName('icon')
@@ -68,6 +70,9 @@ export async function execute(interaction, client) {
   }
 
   await interaction.deferReply({ ephemeral: true });
+  const logIcon = (action, summary) => logEvent(client, guild, 'icon', {
+    title: 'Icon cycler', summary, action, actor: interaction.member ?? interaction.user,
+  });
   if (sub === 'add') {
     const attachment = interaction.options.getAttachment('image');
     const url = interaction.options.getString('url');
@@ -75,6 +80,7 @@ export async function execute(interaction, client) {
     const buffer = attachment ? await downloadIcon(attachment.url) : await downloadIcon(url);
     const image = storeIconImage(guild.id, buffer,
       interaction.options.getString('name') ?? attachment?.name ?? 'icon', interaction.user.id);
+    logIcon('icon-add', `${personLabel(interaction.member ?? interaction.user)} added icon **${image.name}** in **${guild.name}**.`);
     await interaction.editReply({ embeds: [makeEmbed(client, {
       title: 'Icon added',
       description: `#${image.id} ${image.name} (${image.mime}) saved. ${listIconImages(guild.id).length} icon(s) in the cycle.`,
@@ -83,9 +89,11 @@ export async function execute(interaction, client) {
   } else if (sub === 'remove') {
     const id = interaction.options.getInteger('id', true);
     if (!removeIconImage(guild.id, id)) throw new BotError('NOT_FOUND', `No saved icon with ID ${id}.`);
+    logIcon('icon-remove', `${personLabel(interaction.member ?? interaction.user)} removed icon #${id} in **${guild.name}**.`);
     await interaction.editReply({ embeds: [iconStatusEmbed(client, guild)] });
   } else if (sub === 'clear') {
     clearAllIconImages(guild.id);
+    logIcon('icon-clear', `${personLabel(interaction.member ?? interaction.user)} cleared all saved icons in **${guild.name}**.`);
     await interaction.editReply({ embeds: [iconStatusEmbed(client, guild)] });
   } else if (sub === 'interval') {
     const minutes = validateInterval(interaction.options.getInteger('minutes', true));
@@ -97,9 +105,11 @@ export async function execute(interaction, client) {
     await interaction.editReply({ embeds: [iconStatusEmbed(client, guild)] });
   } else if (sub === 'start') {
     startIconCycler(guild);
+    logIcon('icon-start', `${personLabel(interaction.member ?? interaction.user)} started the icon cycler in **${guild.name}**.`);
     await interaction.editReply({ embeds: [iconStatusEmbed(client, guild)] });
   } else if (sub === 'stop') {
     stopIconCycler(guild.id);
+    logIcon('icon-stop', `${personLabel(interaction.member ?? interaction.user)} paused the icon cycler in **${guild.name}**.`);
     await interaction.editReply({ embeds: [iconStatusEmbed(client, guild)] });
   } else if (sub === 'next') {
     const image = await applyNextIcon(guild);
