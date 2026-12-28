@@ -4,7 +4,7 @@ import { colors, makeEmbed } from '../ui.js';
 
 export const data = new SlashCommandBuilder()
   .setName('token')
-  .setDescription('Manage the personal token used for tag and vanity calls')
+  .setDescription('Manage the optional read-only REST token')
   .addSubcommand((s) => s.setName('set').setDescription('Store and validate a user token')
     .addStringOption((o) => o.setName('value').setDescription('Token from the web client').setRequired(true)))
   .addSubcommand((s) => s.setName('check').setDescription('Validate the stored token'))

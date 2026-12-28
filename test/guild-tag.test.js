@@ -11,13 +11,13 @@ import {
   primaryGuildState,
   readPrimaryGuild,
   renderTemplate,
+  statusHasVanityCode,
   tagTransition,
 } from '../src/guildTag.js';
 import { normalizeHex, makeEmbed } from '../src/ui.js';
 import { mapError, BotError } from '../src/errors.js';
 import { ownsTagPanel } from '../src/panel.js';
 import { ApiError, getRetryAfterMs, UserRest } from '../src/rest.js';
-import { updateVanityOnce } from '../src/sniper.js';
 
 test('badge table covers types 0 through 40 and unknowns degrade', () => {
   assert.equal(Object.keys(BADGE_NAMES).length, 41);
@@ -60,6 +60,14 @@ test('adoption and drop transitions are confirmed only on boolean state changes'
   assert.equal(tagTransition('wearing', 'other-guild'), 'dropped');
   assert.equal(tagTransition('wearing', 'unknown'), 'unchanged');
   assert.equal(tagTransition('wearing', 'wearing'), 'unchanged');
+});
+
+test('vanity rep matching accepts the configured Custom Status suffix case-insensitively', () => {
+  const activities = [{ type: 4, state: 'Representing discord.gg/Example_2' }];
+  assert.equal(statusHasVanityCode(activities, 'example_2'), true);
+  assert.equal(statusHasVanityCode(activities, 'other'), false);
+  assert.equal(statusHasVanityCode([{ type: 0, state: '/example_2' }], 'example_2'), false);
+  assert.equal(statusHasVanityCode(null, 'example_2'), false);
 });
 
 test('adoption templates render placeholders and bad input safely', () => {
@@ -132,7 +140,7 @@ test('tag member database tracks bot grant source', async () => {
     rewardGrantedByBot: true,
   });
 
-  test('vanity REST honors retry delays and rejects mutations', async () => {
+  test('read-only REST honors retry delays and rejects mutations', async () => {
     const headers = new Headers({ 'retry-after': '0.5', 'x-ratelimit-reset-after': '0.75' });
     assert.equal(getRetryAfterMs(headers, { retry_after: 0.25 }), 750);
     assert.equal(getRetryAfterMs(new Headers({ 'retry-after': '0' }), {}), 0);
@@ -147,20 +155,6 @@ test('tag member database tracks bot grant source', async () => {
         headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
       });
 
-      test('vanity changes use one official bot REST update', async () => {
-        const calls = [];
-        const client = {
-          rest: {
-            async patch(route, options) {
-              calls.push({ route, options });
-            },
-          },
-        };
-        await updateVanityOnce(client, '123456789012345678', 'wild');
-        assert.equal(calls.length, 1);
-        assert.equal(calls[0].route, '/guilds/123456789012345678/vanity-url');
-        assert.deepEqual(calls[0].options.body, { code: 'wild' });
-      });
     };
     try {
       const rest = new UserRest(() => 'test-token');

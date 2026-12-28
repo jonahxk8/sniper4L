@@ -6,11 +6,14 @@ import { Client, Collection, Events, GatewayIntentBits, REST, Routes } from 'dis
 import { config, storageReport } from './store.js';
 import { UserRest } from './rest.js';
 import { startHealthServer } from './health.js';
-import { runningGuildIds, stopSniper } from './sniper.js';
 import { acknowledgeError } from './errors.js';
-import { getTagConfig, flushDatabase } from './database.js';
+import { getGuardConfig, getTagConfig, flushDatabase } from './database.js';
 import { colors, makeEmbed } from './ui.js';
 import { reconcileGuild, reconcileGuildMember } from './tagReconcile.js';
+import { handleChannelCreate, handleChannelDelete, handleChannelUpdate, handleGuildUpdate } from './vanityGuard.js';
+import { handleVoiceStateUpdate, startVoiceAwardServices } from './voiceAwards.js';
+import { handleVoiceAuditEntry } from './voiceAbuse.js';
+import { applyTop10VoicePermissions, applyVanityVoicePermissions, reconcileVanityPresence } from './repRewards.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -22,7 +25,15 @@ const store = storageReport();
 console.log(`[boot] storage=${store.dir} persistent=${store.persistent}`);
 if (!store.persistent) console.warn('[boot] DATA_DIR unset — token will not survive a redeploy');
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildPresences,
+  ],
+});
 client.commands = new Collection();
 client.userRest = new UserRest(() => config.token);
 
@@ -41,21 +52,30 @@ client.once(Events.ClientReady, async (c) => {
   const body = [...client.commands.values()].map((command) => command.data.toJSON());
   const rest = new REST().setToken(BOT_TOKEN);
   try {
-    if (process.env.GUILD_ID) await rest.put(Routes.applicationGuildCommands(c.user.id, process.env.GUILD_ID), { body });
-    else await rest.put(Routes.applicationCommands(c.user.id), { body });
+    if (process.env.GUILD_ID) {
+      await rest.put(Routes.applicationGuildCommands(c.user.id, process.env.GUILD_ID), { body: [] });
+    }
+    await rest.put(Routes.applicationCommands(c.user.id), { body });
     console.log(`[boot] registered ${body.length} commands`);
   } catch (e) {
     console.error('[boot] command registration failed:', e.message);
+  }
+  startVoiceAwardServices(client);
+  for (const guild of client.guilds.cache.values()) {
+    if (!getGuardConfig(guild.id)?.enabled) continue;
+    await guild.channels.fetch().catch((error) => {
+      console.error('[vanity-guard]', { guildId: guild.id, action: 'startup-channel-fetch', outcome: 'failed', error: error.message });
+    });
   }
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
-      const isOwner = interaction.user.id === OWNER_ID || (interaction.guild && interaction.guild.ownerId === interaction.user.id);
+      const isOwner = interaction.user.id === OWNER_ID;
       if (!isOwner && interaction.commandName === 'token') {
         await interaction.reply({
-          embeds: [makeEmbed(client, { title: 'Owner only', description: 'This command is restricted to the configured owner or server owner.', accent: colors.error })],
+          embeds: [makeEmbed(client, { title: 'Owner only', description: 'This command is restricted to the configured bot owner.', accent: colors.error })],
           ephemeral: true,
         }).catch(() => {});
         return;
@@ -101,6 +121,72 @@ client.on(Events.GuildMemberUpdate, async (_oldMember, newMember) => {
   }
 });
 
+client.on(Events.GuildUpdate, async (oldGuild, newGuild) => {
+  try {
+    await handleGuildUpdate(client, oldGuild, newGuild);
+  } catch (error) {
+    console.error('[vanity-guard]', { guildId: newGuild.id, action: 'guild-update', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.ChannelCreate, async (channel) => {
+  try {
+    await handleChannelCreate(client, channel);
+    if (channel.guild && channel.guild.channels.cache.has(channel.id)) {
+      await applyTop10VoicePermissions(channel.guild, channel);
+      await applyVanityVoicePermissions(channel.guild, channel);
+    }
+  } catch (error) {
+    console.error('[vanity-guard]', { guildId: channel.guild?.id ?? null, action: 'channel-create', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.ChannelDelete, async (channel) => {
+  try {
+    await handleChannelDelete(client, channel);
+  } catch (error) {
+    console.error('[vanity-guard]', { guildId: channel.guild?.id ?? null, action: 'channel-delete', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.ChannelUpdate, async (oldChannel, newChannel) => {
+  try {
+    await handleChannelUpdate(client, oldChannel, newChannel);
+  } catch (error) {
+    console.error('[vanity-guard]', { guildId: newChannel.guild?.id ?? null, action: 'channel-update', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.PresenceUpdate, async (_oldPresence, newPresence) => {
+  try {
+    await reconcileVanityPresence(client, newPresence);
+  } catch (error) {
+    console.error('[vanity-reward]', {
+      guildId: newPresence.guild?.id ?? null,
+      userId: newPresence.userId ?? null,
+      action: 'presence-update',
+      outcome: 'failed',
+      error: error.message,
+    });
+  }
+});
+
+client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  try {
+    handleVoiceStateUpdate(oldState, newState);
+  } catch (error) {
+    console.error('[voice-session]', { guildId: newState.guild.id, userId: newState.id, action: 'voice-state-update', outcome: 'failed', error: error.message });
+  }
+});
+
+client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
+  try {
+    await handleVoiceAuditEntry(client, entry);
+  } catch (error) {
+    console.error('[voice-abuse]', { guildId: guild.id, userId: entry.executorId ?? null, action: 'audit-entry', outcome: 'failed', error: error.message });
+  }
+});
+
 const reconciliationTimer = setInterval(() => {
   for (const guild of client.guilds.cache.values()) {
     if (!getTagConfig(guild.id)?.enabled) continue;
@@ -118,7 +204,6 @@ async function shutdown(signal) {
   shuttingDown = true;
   ready = false;
   console.log(`[shutdown] ${signal}`);
-  for (const guildId of runningGuildIds()) stopSniper(guildId);
   health?.close();
   await client.destroy().catch(() => {});
   flushDatabase();

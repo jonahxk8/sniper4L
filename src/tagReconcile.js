@@ -3,6 +3,7 @@ import { getTagConfig, getTagMember, upsertTagConfig, upsertTagMember } from './
 import { badgeName, buildAdoptionMessage, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
+import { reconcileTagRepRole } from './repRewards.js';
 
 const guildLocks = new Map();
 const memberLocks = new Map();
@@ -90,6 +91,11 @@ async function reconcileMember(client, guild, member) {
     if (adopted) {
       wearingSince = Date.now();
       changed = true;
+      try {
+        await reconcileTagRepRole(guild, fresh, 'adopted');
+      } catch (error) {
+        console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'grant', outcome: 'failed', error: error.message });
+      }
       if (config.reward_role_id) {
         const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);
         const check = canManageRole(guild, role);
@@ -143,6 +149,11 @@ async function reconcileMember(client, guild, member) {
     const dropped = transition === 'dropped';
     if (dropped) {
       changed = true;
+      try {
+        await reconcileTagRepRole(guild, fresh, 'dropped');
+      } catch (error) {
+        console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'schedule-removal', outcome: 'failed', error: error.message });
+      }
       if (config.remove_on_drop && config.reward_role_id && rewardGrantedByBot) {
         const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);
         const check = canManageRole(guild, role);

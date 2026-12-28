@@ -83,6 +83,18 @@ export const db = {
       },
     };
   },
+  transaction(callback) {
+    sqlite.run('BEGIN IMMEDIATE');
+    try {
+      const result = callback();
+      sqlite.run('COMMIT');
+      markDirty();
+      return result;
+    } catch (error) {
+      sqlite.run('ROLLBACK');
+      throw error;
+    }
+  },
   flush: persistDatabase,
   close() {
     if (persistTimer) clearTimeout(persistTimer);
@@ -133,11 +145,145 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_guild_tag_member_guild ON guild_tag_member(guild_id);
   CREATE INDEX IF NOT EXISTS idx_guild_tag_member_user ON guild_tag_member(guild_id, user_id);
+
+  CREATE TABLE IF NOT EXISTS rep_config (
+    guild_id TEXT PRIMARY KEY,
+    vanity_code TEXT,
+    vanity_vc_enabled INTEGER NOT NULL DEFAULT 0,
+    vanity_vc_role_id TEXT,
+    vanity_vc_role_name TEXT NOT NULL DEFAULT 'Vanity VC',
+    vanity_vc_role_color TEXT NOT NULL DEFAULT '#5865F2',
+    vanity_vc_role_hoist INTEGER NOT NULL DEFAULT 0,
+    vanity_vc_role_mentionable INTEGER NOT NULL DEFAULT 0,
+    vanity_message TEXT NOT NULL DEFAULT 'Thanks for repping {server}, {user.mention}!',
+    vanity_announcement_channel_id TEXT,
+    rep_role_enabled INTEGER NOT NULL DEFAULT 1,
+    rep_role_id TEXT,
+    rep_role_name TEXT NOT NULL DEFAULT 'Rep',
+    rep_role_color TEXT NOT NULL DEFAULT '#5865F2',
+    rep_role_hoist INTEGER NOT NULL DEFAULT 0,
+    rep_role_mentionable INTEGER NOT NULL DEFAULT 0,
+    top10_daily_enabled INTEGER NOT NULL DEFAULT 0,
+    top10_weekly_enabled INTEGER NOT NULL DEFAULT 0,
+    top10_role_id TEXT,
+    top10_role_name TEXT NOT NULL DEFAULT 'Top 10 VC',
+    top10_role_color TEXT NOT NULL DEFAULT '#5865F2',
+    top10_role_hoist INTEGER NOT NULL DEFAULT 0,
+    top10_role_mentionable INTEGER NOT NULL DEFAULT 0,
+    abuse_guard_enabled INTEGER NOT NULL DEFAULT 1,
+    abuse_threshold INTEGER NOT NULL DEFAULT 5,
+    abuse_window_minutes INTEGER NOT NULL DEFAULT 10,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS rep_role_grants (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role_kind TEXT NOT NULL,
+    role_id TEXT,
+    granted_by_bot INTEGER NOT NULL DEFAULT 0,
+    remove_after INTEGER,
+    PRIMARY KEY (guild_id, user_id, role_kind)
+  );
+
+  CREATE TABLE IF NOT EXISTS rep_role_suspensions (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role_kind TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, role_kind)
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_sessions (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_intervals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_awards (
+    guild_id TEXT NOT NULL,
+    period_type TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    seconds INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, period_type, period_key, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_period_runs (
+    guild_id TEXT NOT NULL,
+    period_type TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    PRIMARY KEY (guild_id, period_type)
+  );
+
+  CREATE TABLE IF NOT EXISTS guard_config (
+    guild_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    server_name TEXT,
+    vanity_code TEXT,
+    channel_snapshot TEXT NOT NULL DEFAULT '{"channels":[],"categoryMap":{},"channelMap":{}}',
+    allowlist TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_voice_intervals_guild_time ON voice_intervals(guild_id, started_at, ended_at);
+  CREATE INDEX IF NOT EXISTS idx_voice_awards_guild_period ON voice_awards(guild_id, period_type, period_key);
 `);
 
 const guildColumns = db.prepare('PRAGMA table_info(guild_tag_member)').all();
 if (!guildColumns.some((column) => column.name === 'wearing_state')) {
   db.exec('ALTER TABLE guild_tag_member ADD COLUMN wearing_state TEXT');
+}
+
+const repColumns = new Set(db.prepare('PRAGMA table_info(rep_config)').all().map((column) => column.name));
+const repMigrations = {
+  vanity_code: 'TEXT',
+  vanity_vc_enabled: 'INTEGER NOT NULL DEFAULT 0',
+  vanity_vc_role_id: 'TEXT',
+  vanity_vc_role_name: "TEXT NOT NULL DEFAULT 'Vanity VC'",
+  vanity_vc_role_color: "TEXT NOT NULL DEFAULT '#5865F2'",
+  vanity_vc_role_hoist: 'INTEGER NOT NULL DEFAULT 0',
+  vanity_vc_role_mentionable: 'INTEGER NOT NULL DEFAULT 0',
+  vanity_message: "TEXT NOT NULL DEFAULT 'Thanks for repping {server}, {user.mention}!'",
+  vanity_announcement_channel_id: 'TEXT',
+  rep_role_enabled: 'INTEGER NOT NULL DEFAULT 1',
+  rep_role_id: 'TEXT',
+  rep_role_name: "TEXT NOT NULL DEFAULT 'Rep'",
+  rep_role_color: "TEXT NOT NULL DEFAULT '#5865F2'",
+  rep_role_hoist: 'INTEGER NOT NULL DEFAULT 0',
+  rep_role_mentionable: 'INTEGER NOT NULL DEFAULT 0',
+  top10_daily_enabled: 'INTEGER NOT NULL DEFAULT 0',
+  top10_weekly_enabled: 'INTEGER NOT NULL DEFAULT 0',
+  top10_role_id: 'TEXT',
+  top10_role_name: "TEXT NOT NULL DEFAULT 'Top 10 VC'",
+  top10_role_color: "TEXT NOT NULL DEFAULT '#5865F2'",
+  top10_role_hoist: 'INTEGER NOT NULL DEFAULT 0',
+  top10_role_mentionable: 'INTEGER NOT NULL DEFAULT 0',
+  abuse_guard_enabled: 'INTEGER NOT NULL DEFAULT 1',
+  abuse_threshold: 'INTEGER NOT NULL DEFAULT 5',
+  abuse_window_minutes: 'INTEGER NOT NULL DEFAULT 10',
+};
+for (const [column, definition] of Object.entries(repMigrations)) {
+  if (!repColumns.has(column)) db.exec(`ALTER TABLE rep_config ADD COLUMN ${column} ${definition}`);
+}
+const grantColumns = new Set(db.prepare('PRAGMA table_info(rep_role_grants)').all().map((column) => column.name));
+if (!grantColumns.has('role_id')) db.exec('ALTER TABLE rep_role_grants ADD COLUMN role_id TEXT');
+const voiceSessionColumns = new Set(db.prepare('PRAGMA table_info(voice_sessions)').all().map((column) => column.name));
+if (!voiceSessionColumns.has('last_seen_at')) {
+  db.exec('ALTER TABLE voice_sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
+  db.exec('UPDATE voice_sessions SET last_seen_at = started_at WHERE last_seen_at = 0');
 }
 
 export function getTagConfig(guildId) {
@@ -245,4 +391,235 @@ export function upsertTagMember(guildId, userId, patch) {
     updatedAt: Date.now(),
   });
   return getTagMember(guildId, userId);
+}
+
+const REP_CONFIG_DEFAULTS = Object.freeze({
+  vanity_code: null,
+  vanity_vc_enabled: 0,
+  vanity_vc_role_id: null,
+  vanity_vc_role_name: 'Vanity VC',
+  vanity_vc_role_color: '#5865F2',
+  vanity_vc_role_hoist: 0,
+  vanity_vc_role_mentionable: 0,
+  vanity_message: 'Thanks for repping {server}, {user.mention}!',
+  vanity_announcement_channel_id: null,
+  rep_role_enabled: 1,
+  rep_role_id: null,
+  rep_role_name: 'Rep',
+  rep_role_color: '#5865F2',
+  rep_role_hoist: 0,
+  rep_role_mentionable: 0,
+  top10_daily_enabled: 0,
+  top10_weekly_enabled: 0,
+  top10_role_id: null,
+  top10_role_name: 'Top 10 VC',
+  top10_role_color: '#5865F2',
+  top10_role_hoist: 0,
+  top10_role_mentionable: 0,
+  abuse_guard_enabled: 1,
+  abuse_threshold: 5,
+  abuse_window_minutes: 10,
+});
+
+export function getRepConfig(guildId) {
+  return db.prepare('SELECT * FROM rep_config WHERE guild_id = ?').get(guildId) ?? null;
+}
+
+export function upsertRepConfig(guildId, patch) {
+  const current = getRepConfig(guildId);
+  const value = { ...REP_CONFIG_DEFAULTS, ...(current ?? {}), ...patch };
+  const columns = Object.keys(REP_CONFIG_DEFAULTS);
+  const bindings = { guildId, updated_at: Date.now() };
+  for (const column of columns) {
+    const raw = value[column];
+    bindings[column] = [
+      'vanity_vc_enabled', 'vanity_vc_role_hoist', 'vanity_vc_role_mentionable',
+      'rep_role_enabled', 'rep_role_hoist', 'rep_role_mentionable',
+      'top10_daily_enabled', 'top10_weekly_enabled', 'top10_role_hoist',
+      'top10_role_mentionable', 'abuse_guard_enabled',
+    ].includes(column)
+      ? (raw ? 1 : 0)
+      : raw;
+  }
+  const insertColumns = ['guild_id', ...columns, 'updated_at'];
+  const assignments = [...columns, 'updated_at'].map((column) => `${column}=excluded.${column}`).join(', ');
+  db.prepare(`
+    INSERT INTO rep_config (${insertColumns.join(', ')})
+    VALUES (${insertColumns.map((column) => `@${column === 'guild_id' ? 'guildId' : column}`).join(', ')})
+    ON CONFLICT(guild_id) DO UPDATE SET ${assignments}
+  `).run(bindings);
+  return getRepConfig(guildId);
+}
+
+export function getRepRoleGrant(guildId, userId, roleKind) {
+  return db.prepare('SELECT * FROM rep_role_grants WHERE guild_id = ? AND user_id = ? AND role_kind = ?')
+    .get(guildId, userId, roleKind) ?? null;
+}
+
+export function setRepRoleGrant(guildId, userId, roleKind, { roleId = null, grantedByBot, removeAfter = null }) {
+  db.prepare(`
+    INSERT INTO rep_role_grants (guild_id, user_id, role_kind, role_id, granted_by_bot, remove_after)
+    VALUES (@guildId, @userId, @roleKind, @roleId, @grantedByBot, @removeAfter)
+    ON CONFLICT(guild_id, user_id, role_kind) DO UPDATE SET
+      role_id=excluded.role_id,
+      granted_by_bot=excluded.granted_by_bot,
+      remove_after=excluded.remove_after
+  `).run({ guildId, userId, roleKind, roleId, grantedByBot: grantedByBot ? 1 : 0, removeAfter });
+}
+
+export function deleteRepRoleGrant(guildId, userId, roleKind) {
+  db.prepare('DELETE FROM rep_role_grants WHERE guild_id = ? AND user_id = ? AND role_kind = ?')
+    .run(guildId, userId, roleKind);
+}
+
+export function listExpiredRepRoleGrants(now = Date.now()) {
+  return db.prepare('SELECT * FROM rep_role_grants WHERE granted_by_bot = 1 AND remove_after IS NOT NULL AND remove_after <= ?')
+    .all(now);
+}
+
+export function startVoiceSession(guildId, userId, channelId, startedAt = Date.now()) {
+  db.prepare(`
+    INSERT INTO voice_sessions (guild_id, user_id, channel_id, started_at, last_seen_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id) DO NOTHING
+  `).run(guildId, userId, channelId, startedAt, startedAt);
+}
+
+export function heartbeatVoiceSession(guildId, userId, seenAt = Date.now()) {
+  db.prepare('UPDATE voice_sessions SET last_seen_at = ? WHERE guild_id = ? AND user_id = ?')
+    .run(seenAt, guildId, userId);
+}
+
+export function closeVoiceSession(guildId, userId, endedAt = Date.now()) {
+  const session = db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?').get(guildId, userId);
+  if (!session) return null;
+  db.transaction(() => {
+    db.prepare('DELETE FROM voice_sessions WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+    if (endedAt > session.started_at) {
+      db.prepare(`
+        INSERT INTO voice_intervals (guild_id, user_id, channel_id, started_at, ended_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(guildId, userId, session.channel_id, session.started_at, endedAt);
+    }
+  });
+  return session;
+}
+
+export function listVoiceIntervals(guildId, start, end) {
+  const ended = db.prepare(`
+    SELECT guild_id, user_id, channel_id, started_at, ended_at
+    FROM voice_intervals
+    WHERE guild_id = ? AND started_at < ? AND ended_at > ?
+  `).all(guildId, end, start);
+  const active = db.prepare(`
+    SELECT guild_id, user_id, channel_id, started_at, NULL AS ended_at
+    FROM voice_sessions
+    WHERE guild_id = ? AND started_at < ?
+  `).all(guildId, end);
+  return [...ended, ...active];
+}
+
+export function replaceVoiceAwards(guildId, periodType, periodKey, awards) {
+  return updateVoiceAward(guildId, periodType, periodKey, awards);
+}
+
+export function listVoiceAwards(guildId) {
+  return db.prepare('SELECT period_type, period_key, user_id, seconds FROM voice_awards WHERE guild_id = ?')
+    .all(guildId);
+}
+
+export function listActiveVoiceSessions(guildId) {
+  return db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ?').all(guildId);
+}
+
+export function listRepRoleGrants(guildId, roleKind) {
+  return db.prepare('SELECT * FROM rep_role_grants WHERE guild_id = ? AND role_kind = ?')
+    .all(guildId, roleKind);
+}
+
+export function suspendRepRole(guildId, userId, roleKind, expiresAt = Date.now() + 24 * 60 * 60 * 1000) {
+  db.prepare(`
+    INSERT INTO rep_role_suspensions (guild_id, user_id, role_kind, expires_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id, role_kind) DO UPDATE SET expires_at=excluded.expires_at
+  `).run(guildId, userId, roleKind, expiresAt);
+}
+
+export function isRepRoleSuspended(guildId, userId, roleKind, now = Date.now()) {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM rep_role_suspensions
+    WHERE guild_id = ? AND user_id = ? AND role_kind = ? AND expires_at > ?
+  `).get(guildId, userId, roleKind, now));
+}
+
+export function listExpiredRepRoleSuspensions(now = Date.now()) {
+  return db.prepare('SELECT * FROM rep_role_suspensions WHERE expires_at <= ?').all(now);
+}
+
+export function deleteRepRoleSuspension(guildId, userId, roleKind) {
+  db.prepare('DELETE FROM rep_role_suspensions WHERE guild_id = ? AND user_id = ? AND role_kind = ?')
+    .run(guildId, userId, roleKind);
+}
+
+export function getGuardConfig(guildId) {
+  const row = db.prepare('SELECT * FROM guard_config WHERE guild_id = ?').get(guildId);
+  if (!row) return null;
+  return {
+    ...row,
+    enabled: Boolean(row.enabled),
+    channel_snapshot: JSON.parse(row.channel_snapshot || '{"channels":[],"categoryMap":{},"channelMap":{}}'),
+    allowlist: JSON.parse(row.allowlist || '[]'),
+  };
+}
+
+export function upsertGuardConfig(guildId, patch) {
+  const current = getGuardConfig(guildId) ?? {
+    enabled: false,
+    server_name: null,
+    vanity_code: null,
+    channel_snapshot: { channels: [], categoryMap: {}, channelMap: {} },
+    allowlist: [],
+  };
+  const value = { ...current, ...patch };
+  db.prepare(`
+    INSERT INTO guard_config (guild_id, enabled, server_name, vanity_code, channel_snapshot, allowlist, updated_at)
+    VALUES (@guildId, @enabled, @serverName, @vanityCode, @channelSnapshot, @allowlist, @updatedAt)
+    ON CONFLICT(guild_id) DO UPDATE SET
+      enabled=excluded.enabled,
+      server_name=excluded.server_name,
+      vanity_code=excluded.vanity_code,
+      channel_snapshot=excluded.channel_snapshot,
+      allowlist=excluded.allowlist,
+      updated_at=excluded.updated_at
+  `).run({
+    guildId,
+    enabled: value.enabled ? 1 : 0,
+    serverName: value.server_name,
+    vanityCode: value.vanity_code,
+    channelSnapshot: JSON.stringify(value.channel_snapshot),
+    allowlist: JSON.stringify(value.allowlist),
+    updatedAt: Date.now(),
+  });
+  return getGuardConfig(guildId);
+}
+
+export function getVoiceAward(guildId, periodType) {
+  return db.prepare('SELECT period_key FROM voice_period_runs WHERE guild_id = ? AND period_type = ?')
+    .get(guildId, periodType)?.period_key ?? null;
+}
+
+export function updateVoiceAward(guildId, periodType, periodKey, awards) {
+  db.transaction(() => {
+    db.prepare('DELETE FROM voice_awards WHERE guild_id = ? AND period_type = ?')
+      .run(guildId, periodType);
+    const insert = db.prepare(`
+      INSERT INTO voice_awards (guild_id, period_type, period_key, user_id, seconds)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    for (const award of awards) insert.run(guildId, periodType, periodKey, award.userId, award.seconds);
+    db.prepare(`
+      INSERT INTO voice_period_runs (guild_id, period_type, period_key) VALUES (?, ?, ?)
+      ON CONFLICT(guild_id, period_type) DO UPDATE SET period_key=excluded.period_key
+    `).run(guildId, periodType, periodKey);
+  });
 }

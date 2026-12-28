@@ -101,6 +101,15 @@ export function buildAdoptionMessage(template, context) {
   return `${thanks} ${message}`.slice(0, 2000);
 }
 
+export function statusHasVanityCode(activities, vanityCode) {
+  const code = String(vanityCode ?? '').trim().replace(/^\/+/, '');
+  if (!code || !Array.isArray(activities)) return false;
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const suffix = new RegExp(`/${escaped}(?![a-z0-9_-])`, 'i');
+  return activities.some((activity) =>
+    activity.type === 4 && typeof activity.state === 'string' && suffix.test(activity.state));
+}
+
 export function tagTransition(previousState, nextState) {
   if (previousState === 'unknown' || nextState === 'unknown') return 'unchanged';
   if (nextState === 'wearing' && previousState !== 'wearing') return 'adopted';
