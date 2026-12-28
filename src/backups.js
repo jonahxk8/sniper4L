@@ -8,6 +8,8 @@ import {
   upsertPersonalRoleConfig, upsertRepConfig, upsertTagConfig,
 } from './database.js';
 import { BotError } from './errors.js';
+import { setGuardSettings } from './vanityGuard.js';
+import { setFgSettings } from './fgActivity.js';
 import { logEvent } from './logs.js';
 import { dataDirPath } from './store.js';
 
@@ -485,10 +487,10 @@ export function applyImport(guild, obj) {
     const patch = pick(obj.personal,
       ['enabled', 'allow_hoist', 'allow_mentionable', 'allow_icon', 'max_shares']);
     if (obj.personal.anchor_role_id !== undefined) {
-      patch.anchor_role_id = keepRole(obj.personal.anchor_role_id, 'personal-role anchor');
+      patch.anchor_role_id = keepRole(obj.personal.anchor_role_id, 'FG base role');
     }
     upsertPersonalRoleConfig(guild.id, patch);
-    lines.push('Personal rep role settings applied.');
+    lines.push('FG role settings applied.');
   }
   if (obj.icon) {
     const interval = obj.icon.interval ?? obj.icon.interval_minutes;
@@ -517,6 +519,53 @@ export function applyImport(guild, obj) {
       let next = value;
       if (key === 'logs' && value && typeof value === 'object' && value.channelId) {
         next = { ...value, channelId: keepChannel(value.channelId, 'log channel') };
+      }
+      if (key === 'guard' && value && typeof value === 'object') {
+        // Validate/normalize guard granularity; drop IDs that do not
+        // exist here; never import an active panic. Baseline untouched.
+        const keepIds = (ids, exists) => (Array.isArray(ids) ? ids.filter(exists) : []);
+        setGuardSettings(guild.id, {
+          trustedBots: keepIds(value.trustedBots, (id) => typeof id === 'string'),
+          dryRun: Boolean(value.dryRun),
+          panicUntil: null,
+          modules: value.modules ?? {},
+          sub: value.sub ?? {},
+          ignoredChannels: keepIds(value.ignoredChannels, channelExists),
+          ignoredCategories: keepIds(value.ignoredCategories, channelExists),
+          ignoredRoles: keepIds(value.ignoredRoles, roleExists),
+          trustedRoles: keepIds(value.trustedRoles, roleExists),
+          logUnguarded: Boolean(value.logUnguarded),
+        });
+        lines.push('Guard preset/sub-toggles/exemptions applied (baseline not imported).');
+        applied += 1;
+        continue;
+      }
+      if (key === 'fg' && value && typeof value === 'object') {
+        const boardChannel = value.board?.channelId
+          ? keepChannel(value.board.channelId, 'FG board channel') : null;
+        const vcCategory = value.vc?.categoryId
+          ? keepChannel(value.vc.categoryId, 'FG VC category') : null;
+        setFgSettings(guild.id, {
+          timezone: value.timezone,
+          leaderboardEnabled: value.leaderboardEnabled !== false,
+          antispam: value.antispam ?? {},
+          board: {
+            ...(value.board ?? {}),
+            channelId: boardChannel,
+            messageId: boardChannel ? value.board?.messageId ?? null : null,
+            enabled: Boolean(value.board?.enabled && boardChannel),
+            lastHash: null, failures: 0, backoffUntil: null,
+          },
+          vc: {
+            ...(value.vc ?? {}),
+            categoryId: vcCategory,
+            channels: Object.fromEntries(Object.entries(value.vc?.channels ?? {})
+              .filter(([, channelId]) => channelExists(channelId))),
+          },
+        });
+        lines.push('FG leaderboard/board/VC settings applied.');
+        applied += 1;
+        continue;
       }
       setGuildSetting(guild.id, key, next);
       applied += 1;

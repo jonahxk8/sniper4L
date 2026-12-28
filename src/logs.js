@@ -1,5 +1,5 @@
 import { getGuildSetting, getTagConfig, insertBotLog, listBotLogs, pruneBotLogs, setGuildSetting } from './database.js';
-import { bleedEmbed, personLabel } from './bleed.js';
+import { bleedPayload, personLabel } from './bleed.js';
 
 // Per-guild log channel + per-category toggles (item 15). Categories:
 // guard, roles, icon, milestones, backup, doctor, tag.
@@ -108,10 +108,10 @@ const logAggregator = new EventAggregator({
     const channel = await guild.channels.fetch(channelId).catch(() => null);
     if (!channel?.isTextBased()) return;
     const payloadMsg = {
-      embeds: [bleedEmbed(client, {
+      ...bleedPayload(client, {
         title: payload.title, summary: payload.summary, fields: payload.fields,
         alert: payload.alert, footer: guild.name,
-      })],
+      }),
       allowedMentions: { parse: [] },
     };
     // DB record already exists; retry transient channel failures once.
@@ -154,7 +154,7 @@ function labelOf(person, fallbackId) {
 export function logEvent(client, guild, category, {
   title, summary, fields = [], alert = false, action = null,
   actor = null, actorId = null, target = null, targetId = null, details = null,
-  channelId = null,
+  channelId = null, dbOnly = false,
 } = {}) {
   try {
     const cleanSummary = redactSecrets(String(summary ?? title ?? 'Event'));
@@ -173,7 +173,7 @@ export function logEvent(client, guild, category, {
   } catch (error) {
     console.error('[logger]', { category, action: 'db-write', outcome: 'failed', error: error.message });
   }
-  if (!guild) return;
+  if (!guild || dbOnly) return;
   const settings = logSettings(guild.id);
   // channelId overrides the general log channel for this event only (e.g.
   // tag adopt/drop logs go to the tag log channel); general bot logs keep
@@ -211,10 +211,10 @@ const dmAggregator = new EventAggregator({
     if (!pending) return;
     const { client, user, guild } = pending;
     await user.send({
-      embeds: [bleedEmbed(client, {
+      ...bleedPayload(client, {
         title: payload.title, summary: payload.summary, fields: payload.fields,
         alert: payload.alert, footer: guild?.name ?? null,
-      })],
+      }),
       allowedMentions: { parse: [] },
     }).catch(() => {});
   },
@@ -234,7 +234,7 @@ export async function sendBleedDm(client, user, guild, options) {
   if (!user) return false;
   try {
     await user.send({
-      embeds: [bleedEmbed(client, { ...options, footer: options.footer ?? guild?.name ?? null })],
+      ...bleedPayload(client, { ...options, footer: options.footer ?? guild?.name ?? null }),
       allowedMentions: { parse: [] },
     });
     return true;

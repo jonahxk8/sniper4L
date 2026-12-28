@@ -26,6 +26,8 @@ import { startCleanupService } from './cleanup.js';
 import { startStreakService } from './streaks.js';
 import { flushPendingLogsAndDms, logEvent, logSettings } from './logs.js';
 import { personLabel } from './bleed.js';
+import { compactTracking, handleFgMessage, handleFgMessageDelete, startFgServices } from './fgActivity.js';
+import { backfillTagEvents } from './streaks.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -87,6 +89,11 @@ client.once(Events.ClientReady, async (c) => {
   startBackupService(client);
   startCleanupService(client);
   startStreakService(client);
+  startFgServices(client);
+  compactTracking();
+  for (const guild of client.guilds.cache.values()) {
+    try { backfillTagEvents(guild.id); } catch { /* audit log backfill is best-effort */ }
+  }
   for (const guild of client.guilds.cache.values()) {
     if (!getGuardConfig(guild.id)?.enabled) continue;
     await initializeGuard(guild).catch((error) => {
@@ -122,9 +129,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.customId.startsWith('cfg:')) {
         const mod = await import('./commands/config.js');
         await mod.handleConfigComponent(interaction, client);
-      } else if (interaction.customId.startsWith('rr:')) {
-        const mod = await import('./commands/rr.js');
-        await mod.handleShareButton(interaction, client);
+      } else if (interaction.customId.startsWith('fg:')) {
+        const mod = await import('./commands/fg.js');
+        await mod.handleFgComponent(interaction, client);
       } else if (interaction.customId.startsWith('tag:')) {
         const mod = await import('./commands/tag.js');
         await mod.handleTagComponent(interaction, client);
@@ -150,6 +157,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       } else if (interaction.customId.startsWith('tag-modal:')) {
         const mod = await import('./commands/tag.js');
         await mod.handleTagModal(interaction, client);
+      } else if (interaction.customId.startsWith('fg-modal:')) {
+        const mod = await import('./commands/fg.js');
+        await mod.handleFgModal(interaction, client);
       }
     }
   } catch (error) {
@@ -244,9 +254,22 @@ client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
 
 client.on(Events.MessageCreate, async (message) => {
   try {
+    handleFgMessage(message);
+  } catch (error) {
+    console.error('[fg-activity]', { guildId: message.guildId, userId: message.author?.id, error: error.message });
+  }
+  try {
     await handlePrefixMessage(message, client);
   } catch (error) {
     console.error('[prefix]', { guildId: message.guildId, userId: message.author?.id, error: error.message });
+  }
+});
+
+client.on(Events.MessageDelete, async (message) => {
+  try {
+    handleFgMessageDelete(message);
+  } catch (error) {
+    console.error('[fg-activity]', { guildId: message.guildId, action: 'delete', error: error.message });
   }
 });
 

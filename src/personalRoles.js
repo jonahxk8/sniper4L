@@ -1,10 +1,15 @@
 import { PermissionFlagsBits } from 'discord.js';
 import {
-  addPersonalShare, clearPersonalShares, deletePersonalRole, getCooldown,
+  addPersonalAuth, addPersonalShare, clearFgMainsForOwner, clearPersonalAuth,
+  clearPersonalShares, deletePersonalRole, getCooldown, getFgMain,
   getGuildSetting, getPersonalRole, getPersonalRoleByRoleId, getPersonalRoleConfig,
-  getTagMember, listExpiredPersonalRoles, listPersonalShares, removePersonalShare,
-  setCooldown, upsertPersonalRole, upsertPersonalRoleConfig,
+  getRepRoleGrant, getTagMember, listAllPersonalRoles, listExpiredPersonalRoles,
+  listPersonalAuth, listPersonalAuthForUser,
+  listPersonalRoles, listPersonalShares, listPersonalSharesForUser,
+  removePersonalAuth, removePersonalShare, setCooldown, setFgMain,
+  upsertPersonalRole, upsertPersonalRoleConfig,
 } from './database.js';
+import { DEFAULT_AVATAR_COLOR, getMemberAvatarDominantColor } from './avatarColor.js';
 import { BotError } from './errors.js';
 import { primaryGuildState, readPrimaryGuild } from './guildTag.js';
 import { canManageRole } from './permissions.js';
@@ -30,28 +35,58 @@ export function isEligibleState(state, storedState) {
   return state === 'wearing' || (state === 'unknown' && storedState === 'wearing');
 }
 
+// FG gate (per Jiah): repping the tag OR an earned VC perm role
+// (Top 10 VC / Vanity VC granted by the bot — manual assignment does
+// not count). VC-perm path is a config toggle, default on.
+export function vcPermQualifiesEnabled(guildId) {
+  return getGuildSetting(guildId, 'fg', null)?.vcPermQualifies !== false;
+}
+
+export function hasEarnedVcPerm(guildId, userId, member = null, now = Date.now()) {
+  if (!vcPermQualifiesEnabled(guildId)) return false;
+  for (const kind of ['top10', 'vanity_vc']) {
+    const grant = getRepRoleGrant(guildId, userId, kind);
+    if (!grant?.granted_by_bot) continue;
+    if (grant.remove_after && grant.remove_after <= now) continue;
+    if (member && grant.role_id && !member.roles?.cache?.has(grant.role_id)) continue;
+    return true;
+  }
+  return false;
+}
+
+export const FG_QUALIFY_MESSAGE =
+  'FG roles are for members repping the server tag or who earned a VC perm role (Top 10 VC / Vanity VC). Wear the tag or earn VC perms first, then try again.';
+
 export async function memberEligibility(guild, member) {
   const fresh = await guild.members.fetch({ user: member.id, force: true }).catch(() => member);
   const state = primaryGuildState(readPrimaryGuild(fresh), guild.id);
   const stored = getTagMember(guild.id, member.id)?.wearing_state;
-  return { eligible: isEligibleState(state, stored), state, member: fresh };
+  const repping = isEligibleState(state, stored);
+  const vcPerm = hasEarnedVcPerm(guild.id, member.id, fresh);
+  return { eligible: repping || vcPerm, repping, vcPerm, state, member: fresh };
+}
+
+// Sync check from stored state (sweeps): wearing in DB or earned VC perm.
+export function qualifiesSync(guildId, userId, member = null) {
+  return getTagMember(guildId, userId)?.wearing_state === 'wearing'
+    || hasEarnedVcPerm(guildId, userId, member);
 }
 
 export async function assertEligible(guild, member) {
   const config = personalConfig(guild.id);
-  if (!config.enabled) throw new BotError('DISABLED', 'Personal rep roles are turned off in this server. An admin can enable them in /config.');
+  if (!config.enabled) throw new BotError('DISABLED', 'FG roles are turned off in this server. An admin can enable them in /config.');
   const { eligible, state, member: fresh } = await memberEligibility(guild, member);
   if (!eligible) {
     throw new BotError('NOT_ELIGIBLE', state === 'unknown'
-      ? 'Discord has not reported your Server Tag yet. Wear this server\'s tag, wait a moment, then try again.'
-      : 'Personal rep roles are for members wearing this server\'s tag. Adopt the tag first, then try again.');
+      ? 'Discord has not reported your Server Tag yet. Wear this server\'s tag (or earn a VC perm role), wait a moment, then try again.'
+      : FG_QUALIFY_MESSAGE);
   }
   return fresh;
 }
 
 function assertBotCanManage(guild) {
   if (!guild.members.me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
-    throw new BotError('MISSING_PERMISSION', 'The bot needs Manage Roles for personal rep roles.');
+    throw new BotError('MISSING_PERMISSION', 'The bot needs Manage Roles for FG roles.');
   }
 }
 
@@ -139,11 +174,11 @@ export function safeDefaultRoleName(member, guildId = null) {
   const candidates = [member?.displayName, member?.user?.username, member?.username]
     .filter(Boolean).map((v) => String(v).trim().slice(0, 50));
   for (const candidate of candidates) {
-    for (const attempt of [candidate, `${candidate} Rep`.slice(0, 50)]) {
+    for (const attempt of [candidate, `${candidate} FG`.slice(0, 50)]) {
       try { return validateRoleName(attempt, blocklist); } catch { /* try next */ }
     }
   }
-  return 'Rep';
+  return 'FG';
 }
 
 // --- Anti-abuse: edit cooldowns ---
@@ -195,16 +230,31 @@ export function parseOnOff(value) {
   return null;
 }
 
+export const HOLOGRAPHIC_COLORS = Object.freeze({
+  primary: '#a9c9ff', secondary: '#ffbbec', tertiary: '#ffc3a0',
+});
+export function isHolographic(settings) {
+  return settings?.color?.toLowerCase() === HOLOGRAPHIC_COLORS.primary
+    && settings?.color2?.toLowerCase() === HOLOGRAPHIC_COLORS.secondary;
+}
 function roleOptions(guild, settings, config) {
   const options = {
-    name: settings.name || 'Rep',
-    color: settings.color || '#5865F2',
+    name: settings.name || 'FG',
     hoist: Boolean(settings.hoist) && Boolean(config.allow_hoist),
     // Mentionable stays off unless the member turned it on (tier-gated)
     // and an admin allows it (allow_mentionable defaults off).
     mentionable: Boolean(settings.mentionable) && Boolean(config.allow_mentionable),
     permissions: [],
   };
+  if (settings.color2) {
+    options.colors = {
+      primaryColor: settings.color || '#5865F2',
+      secondaryColor: settings.color2,
+      ...(isHolographic(settings) ? { tertiaryColor: HOLOGRAPHIC_COLORS.tertiary } : {}),
+    };
+  } else {
+    options.color = settings.color || '#5865F2';
+  }
   if (config.allow_icon) {
     if (settings.unicode_emoji) options.unicodeEmoji = settings.unicode_emoji;
     else if (settings.icon_url) options.icon = settings.icon_url;
@@ -223,7 +273,7 @@ async function positionRole(guild, role, config) {
     : Math.max(1, (me?.roles.highest.position ?? 2) - 1);
   if (role.position !== target && target < (me?.roles.highest.position ?? 0)) {
     markBotAction(guild.id, 'role', role.id);
-    await role.setPosition(target, { reason: 'Position personal rep role' }).catch(() => {});
+    await role.setPosition(target, { reason: 'Position FG role under base role' }).catch(() => {});
   }
 }
 
@@ -232,9 +282,9 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
   assertBotCanManage(guild);
   const config = personalConfig(guild.id);
   let settings = getPersonalRole(guild.id, member.id);
-  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted personal roles in this server.');
-  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable personal roles in this server.');
-  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled personal role icons in this server.');
+  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted FG roles in this server.');
+  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable FG roles in this server.');
+  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled FG role icons in this server.');
   assertTierPerks(guild.id, member.id, patch, settings);
   if (!settings) {
     settings = upsertPersonalRole(guild.id, member.id, {
@@ -258,19 +308,25 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
     ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
   let created = false;
   if (!role) {
+    if (!settings.color) {
+      const avatarColor = await getMemberAvatarDominantColor(member).catch(() => null);
+      settings = upsertPersonalRole(guild.id, member.id, {
+        color: avatarColor ?? DEFAULT_AVATAR_COLOR,
+      });
+    }
     if (guild.roles.cache.size >= MAX_GUILD_ROLES) {
-      throw new BotError('ROLE_LIMIT', `This server has reached Discord's ${MAX_GUILD_ROLES}-role limit, so a personal role cannot be created right now.`);
+      throw new BotError('ROLE_LIMIT', `This server has reached Discord's ${MAX_GUILD_ROLES}-role limit, so an FG role cannot be created right now.`);
     }
     markBotAction(guild.id, 'role-create');
     try {
-      role = await guild.roles.create({ ...roleOptions(guild, settings, config), reason: `Personal rep role for ${member.user.tag}` });
+      role = await guild.roles.create({ ...roleOptions(guild, settings, config), reason: `FG role for ${member.user.tag}` });
     } catch (error) {
-      // Role icons need level-2 boosts; retry without icon rather than failing.
-      if (settings.icon_url || settings.unicode_emoji) {
-        const opts = roleOptions(guild, settings, config);
-        delete opts.icon; delete opts.unicodeEmoji;
-        role = await guild.roles.create({ ...opts, reason: `Personal rep role for ${member.user.tag}` });
-      } else throw error;
+      // Gradient/holographic needs Enhanced Role Styles; icons need
+      // level-2 boosts. Retry solid + iconless rather than failing.
+      const opts = roleOptions(guild, settings, config);
+      delete opts.icon; delete opts.unicodeEmoji;
+      if (opts.colors) { opts.color = opts.colors.primaryColor; delete opts.colors; }
+      role = await guild.roles.create({ ...opts, reason: `FG role for ${member.user.tag}` });
     }
     created = true;
     settings = upsertPersonalRole(guild.id, member.id, { role_id: role.id, active: 1, remove_after: null });
@@ -283,11 +339,11 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
   const hadRole = member.roles.cache.has(role.id);
   if (!hadRole) {
     markBotAction(guild.id, 'member-role', member.id);
-    await member.roles.add(role, 'Personal rep role');
+    await member.roles.add(role, 'FG role');
   }
   if (created || !hadRole) {
-    logRole(guild, 'Personal rep role granted',
-      `${personLabel(member)} was granted their personal rep role <@&${role.id}> in **${guild.name}**.`,
+    logRole(guild, 'FG role granted',
+      `${personLabel(member)} was granted their FG role <@&${role.id}> in **${guild.name}**.`,
       [{ name: 'Member', value: `${personLabel(member)}\n<@${member.id}>`, inline: true },
         { name: 'Role', value: `<@&${role.id}>`, inline: true }]);
   }
@@ -295,47 +351,59 @@ export async function ensurePersonalRole(guild, member, patch = {}) {
 }
 
 const EDIT_ACTIONS = [
-  ['name', 'rename'], ['color', 'color'], ['icon_url', 'icon'],
+  ['name', 'rename'], ['color', 'color'], ['color2', 'color'], ['icon_url', 'icon'],
   ['unicode_emoji', 'icon'], ['hoist', 'hoist'], ['mentionable', 'mentionable'],
 ];
 
 export async function editPersonalRole(guild, member, patch, { skipCooldown = false } = {}) {
   const fresh = await assertEligible(guild, member);
   const config = personalConfig(guild.id);
-  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted personal roles in this server.');
-  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable personal roles in this server.');
-  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled personal role icons in this server.');
+  if (patch.hoist && !config.allow_hoist) throw new BotError('DISABLED', 'Admins have disabled hoisted FG roles in this server.');
+  if (patch.mentionable && !config.allow_mentionable) throw new BotError('DISABLED', 'Admins have disabled mentionable FG roles in this server.');
+  if ((patch.icon_url || patch.unicode_emoji) && !config.allow_icon) throw new BotError('DISABLED', 'Admins have disabled FG role icons in this server.');
   assertTierPerks(guild.id, member.id, patch, getPersonalRole(guild.id, member.id));
   if (patch.name !== undefined) {
     patch.name = validateRoleName(patch.name, personalAbuseSettings(guild.id).blocklist);
   }
-  if (patch.color !== undefined && patch.color !== null) {
-    const color = normalizeHex(patch.color.startsWith('#') ? patch.color : `#${patch.color}`);
-    if (!color) throw new BotError('BAD_INPUT', 'Use a hex color like #FF66AA.');
-    patch.color = color;
+  for (const key of ['color', 'color2']) {
+    if (patch[key] !== undefined && patch[key] !== null) {
+      const color = normalizeHex(String(patch[key]).startsWith('#') ? patch[key] : `#${patch[key]}`);
+      if (!color) throw new BotError('BAD_INPUT', 'Use a hex color like #FF66AA.');
+      patch[key] = color;
+    }
   }
   const actions = [...new Set(EDIT_ACTIONS.filter(([key]) => key in patch).map(([, action]) => action))];
   if (!skipCooldown) for (const action of actions) assertCooldown(guild.id, member.id, action);
   const { role } = await ensurePersonalRole(guild, fresh, patch);
   const settings = getPersonalRole(guild.id, member.id);
   markBotAction(guild.id, 'role', role.id);
+  let styleNote = null;
   try {
-    await role.edit({ ...roleOptions(guild, settings, config), reason: 'Personal rep role customized' });
+    await role.edit({ ...roleOptions(guild, settings, config), reason: 'FG role customized' });
   } catch (error) {
-    if (settings.icon_url || settings.unicode_emoji) {
+    if (settings.color2) {
+      // Enhanced Role Styles perk missing: solid first color, say why.
+      const opts = roleOptions(guild, settings, config);
+      opts.color = opts.colors.primaryColor; delete opts.colors;
+      try {
+        await role.edit({ ...opts, reason: 'FG role customized (solid fallback)' });
+        styleNote = isHolographic(settings)
+          ? `Holographic needs the Enhanced Role Styles perk (3 server boosts on it), so your role is solid ${settings.color} for now.`
+          : `Gradients need the Enhanced Role Styles perk (3 server boosts on it), so your role is solid ${settings.color} for now.`;
+      } catch { throw error; }
+    } else if (settings.icon_url || settings.unicode_emoji) {
       throw new BotError('BAD_INPUT', 'Discord rejected that role icon. Role icons need a level-2 boosted server and a PNG/JPG under 256KB, or use a unicode emoji.');
-    }
-    throw error;
+    } else throw error;
   }
   await positionRole(guild, role, config);
   if (!skipCooldown) for (const action of actions) touchCooldown(guild.id, member.id, action);
-  return { role, settings: getPersonalRole(guild.id, member.id) };
+  return { role, settings: getPersonalRole(guild.id, member.id), styleNote };
 }
 
 export async function resetPersonalRole(guild, member) {
   return editPersonalRole(guild, member, {
     name: safeDefaultRoleName(member, guild.id),
-    color: null, hoist: 0, mentionable: 0, icon_url: null, unicode_emoji: null,
+    color: null, color2: null, hoist: 0, mentionable: 0, icon_url: null, unicode_emoji: null,
   }, { skipCooldown: true });
 }
 
@@ -347,7 +415,7 @@ async function stripRoleFromHolders(guild, settings, includeOwner = true) {
     const holder = await guild.members.fetch(userId).catch(() => null);
     if (holder && role && holder.roles.cache.has(role.id)) {
       markBotAction(guild.id, 'member-role', userId);
-      await holder.roles.remove(role, 'Personal rep role no longer applies').catch(() => {});
+      await holder.roles.remove(role, 'FG role no longer applies').catch(() => {});
     }
   }
 }
@@ -357,6 +425,8 @@ async function stripRoleFromHolders(guild, settings, includeOwner = true) {
 export function schedulePersonalRemoval(guildId, userId) {
   const settings = getPersonalRole(guildId, userId);
   if (!settings?.active) return;
+  // Still qualifies via earned VC perms: no grace/expiry.
+  if (hasEarnedVcPerm(guildId, userId)) return;
   upsertPersonalRole(guildId, userId, { remove_after: Date.now() + PERSONAL_GRACE_MS, share_open: 0 });
 }
 
@@ -370,13 +440,29 @@ export async function restorePersonalRole(guild, member) {
     const holder = await guild.members.fetch(share.user_id).catch(() => null);
     if (holder && !holder.roles.cache.has(role.id)) {
       markBotAction(guild.id, 'member-role', holder.id);
-      await holder.roles.add(role, 'Shared personal rep role restored').catch(() => {});
+      await holder.roles.add(role, 'Shared FG role restored').catch(() => {});
     }
   }
   return role;
 }
 
 export async function expirePersonalRoles(client, now = Date.now()) {
+  // Qualification sweep: owners who lost BOTH tag and VC perms enter
+  // the 3-hour grace; re-qualifying cancels it.
+  for (const row of listAllPersonalRoles()) {
+    if (!row.active || row.fg_exempt || !client.guilds.cache.has(row.guild_id)) continue;
+    const guild = client.guilds.cache.get(row.guild_id);
+    const member = guild.members.cache.get(row.user_id) ?? null;
+    if (qualifiesSync(row.guild_id, row.user_id, member)) {
+      if (row.remove_after) {
+        upsertPersonalRole(row.guild_id, row.user_id, { remove_after: null });
+      }
+    } else if (!row.remove_after) {
+      upsertPersonalRole(row.guild_id, row.user_id, {
+        remove_after: now + PERSONAL_GRACE_MS, share_open: 0,
+      });
+    }
+  }
   for (const settings of listExpiredPersonalRoles(now)) {
     const guild = client.guilds.cache.get(settings.guild_id);
     if (!guild) continue;
@@ -385,8 +471,8 @@ export async function expirePersonalRoles(client, now = Date.now()) {
       clearPersonalShares(guild.id, settings.user_id);
       upsertPersonalRole(guild.id, settings.user_id, { active: 0, remove_after: null, share_open: 0 });
       const owner = guild.members.cache.get(settings.user_id);
-      logRole(guild, 'Personal rep role expired',
-        `${owner ? personLabel(owner) : `<@${settings.user_id}>`} lost their personal rep role in **${guild.name}** after the 3-hour grace.`);
+      logRole(guild, 'FG role expired',
+        `${owner ? personLabel(owner) : `<@${settings.user_id}>`} lost their FG role in **${guild.name}** after the 3-hour grace.`);
     } catch (error) {
       console.error('[personal-role]', { guildId: guild.id, userId: settings.user_id, action: 'expire', outcome: 'failed', error: error.message });
     }
@@ -395,18 +481,19 @@ export async function expirePersonalRoles(client, now = Date.now()) {
 
 export async function deleteOwnPersonalRole(guild, member) {
   const settings = getPersonalRole(guild.id, member.id);
-  if (!settings) throw new BotError('NOT_FOUND', 'You do not have a personal rep role yet. Create one with ,rr create.');
+  if (!settings) throw new BotError('NOT_FOUND', 'You do not have an FG role yet. Create one with ,fg create.');
   await stripRoleFromHolders(guild, settings);
   if (settings.role_id) {
     const role = await guild.roles.fetch(settings.role_id).catch(() => null);
     if (role && canManageRole(guild, role).ok) {
       markBotAction(guild.id, 'role-delete', role.id);
-      await role.delete('Owner deleted their personal rep role').catch(() => {});
+      await role.delete('Owner deleted their FG role').catch(() => {});
     }
   }
+  clearFgMainsForOwner(guild.id, member.id);
   deletePersonalRole(guild.id, member.id);
-  logRole(guild, 'Personal rep role deleted',
-    `${personLabel(member)} deleted their personal rep role in **${guild.name}**.`);
+  logRole(guild, 'FG role deleted',
+    `${personLabel(member)} deleted their FG role in **${guild.name}**.`);
 }
 
 // --- Sharing ---
@@ -446,7 +533,7 @@ export async function openShare(guild, member) {
 // respecting the same tier/admin limits as a claim-button claim.
 export async function shareWithMember(guild, owner, target) {
   if (!target) throw new BotError('BAD_INPUT', 'Tell me who to share with: @mention, username, display name, or user ID.');
-  if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot hold a shared rep role.`);
+  if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot hold a shared FG role.`);
   if (target.id === owner.id) throw new BotError('BAD_INPUT', 'That is your own role — you already have it.');
   const existing = getPersonalRole(guild.id, owner.id);
   if (existing?.role_id && listPersonalShares(guild.id, owner.id).some((s) => s.user_id === target.id)) {
@@ -468,31 +555,31 @@ export async function shareWithMember(guild, owner, target) {
 
 export async function closeShare(guild, member, targetId = null) {
   const settings = getPersonalRole(guild.id, member.id);
-  if (!settings) throw new BotError('NOT_FOUND', 'You do not have a personal rep role yet.');
+  if (!settings) throw new BotError('NOT_FOUND', 'You do not have an FG role yet.');
   if (targetId) {
     const holder = await guild.members.fetch(targetId).catch(() => null);
     removePersonalShare(guild.id, member.id, targetId);
     const role = settings.role_id ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
     if (holder && role && holder.roles.cache.has(role.id)) {
       markBotAction(guild.id, 'member-role', targetId);
-      await holder.roles.remove(role, 'Shared personal rep role unshared').catch(() => {});
+      await holder.roles.remove(role, 'Shared FG role unshared').catch(() => {});
     }
-    logRole(guild, 'Personal rep role unshared',
-      `${personLabel(member)} removed ${holder ? personLabel(holder) : `<@${targetId}>`} from their shared personal rep role in **${guild.name}**.`);
+    logRole(guild, 'FG role unshared',
+      `${personLabel(member)} removed ${holder ? personLabel(holder) : `<@${targetId}>`} from their shared FG role in **${guild.name}**.`);
     return { removed: targetId };
   }
   const holderCount = listPersonalShares(guild.id, member.id).length;
   await stripRoleFromHolders(guild, settings, false);
   clearPersonalShares(guild.id, member.id);
   upsertPersonalRole(guild.id, member.id, { share_open: 0 });
-  logRole(guild, 'Personal rep role unshared',
-    `${personLabel(member)} stopped sharing their personal rep role in **${guild.name}** (${holderCount} holder${holderCount === 1 ? '' : 's'} removed).`);
+  logRole(guild, 'FG role unshared',
+    `${personLabel(member)} stopped sharing their FG role in **${guild.name}** (${holderCount} holder${holderCount === 1 ? '' : 's'} removed).`);
   return { removed: 'all' };
 }
 
 export async function claimSharedRole(guild, ownerId, claimer) {
   const settings = getPersonalRole(guild.id, ownerId);
-  if (!settings?.role_id) throw new BotError('NOT_FOUND', 'That personal role no longer exists.');
+  if (!settings?.role_id) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
   const limit = tierForMember(guild.id, ownerId).perks.shareSlots;
   const shares = listPersonalShares(guild.id, ownerId);
   const decision = shareDecision({
@@ -508,13 +595,13 @@ export async function claimSharedRole(guild, ownerId, claimer) {
     throw new BotError('BAD_INPUT', decision.reason);
   }
   const role = await guild.roles.fetch(settings.role_id).catch(() => null);
-  if (!role) throw new BotError('NOT_FOUND', 'That personal role no longer exists.');
+  if (!role) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
   markBotAction(guild.id, 'member-role', claimer.id);
-  await claimer.roles.add(role, 'Claimed shared personal rep role');
+  await claimer.roles.add(role, 'Accepted shared FG role');
   addPersonalShare(guild.id, ownerId, claimer.id);
   const owner = guild.members.cache.get(ownerId);
-  logRole(guild, 'Personal rep role shared',
-    `${personLabel(claimer)} now holds ${owner ? personLabel(owner) : `<@${ownerId}>`}'s shared personal rep role <@&${role.id}> in **${guild.name}**.`);
+  logRole(guild, 'FG role shared',
+    `${personLabel(claimer)} now holds ${owner ? personLabel(owner) : `<@${ownerId}>`}'s shared FG role <@&${role.id}> in **${guild.name}**.`);
   return role;
 }
 
@@ -524,11 +611,11 @@ export async function unclaimSharedRole(guild, ownerId, claimer) {
   const role = settings?.role_id ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
   if (role && claimer.roles.cache.has(role.id)) {
     markBotAction(guild.id, 'member-role', claimer.id);
-    await claimer.roles.remove(role, 'Removed shared personal rep role');
+    await claimer.roles.remove(role, 'Removed shared FG role');
   }
   const owner = guild.members.cache.get(ownerId);
-  logRole(guild, 'Personal rep role unshared',
-    `${personLabel(claimer)} removed ${owner ? personLabel(owner) : `<@${ownerId}>`}'s shared personal rep role in **${guild.name}**.`);
+  logRole(guild, 'FG role unshared',
+    `${personLabel(claimer)} removed ${owner ? personLabel(owner) : `<@${ownerId}>`}'s shared FG role in **${guild.name}**.`);
   return role;
 }
 
@@ -537,6 +624,8 @@ export async function handlePersonalRoleDeleted(guild, roleId) {
   const settings = getPersonalRoleByRoleId(guild.id, roleId);
   if (!settings) return false;
   clearPersonalShares(guild.id, settings.user_id);
+  clearPersonalAuth(guild.id, settings.user_id);
+  clearFgMainsForOwner(guild.id, settings.user_id);
   upsertPersonalRole(guild.id, settings.user_id, { role_id: null, active: 0, share_open: 0, remove_after: null });
   return true;
 }
@@ -547,6 +636,521 @@ export async function handleOwnerLeft(guild, userId) {
   await stripRoleFromHolders(guild, settings);
   clearPersonalShares(guild.id, userId);
   upsertPersonalRole(guild.id, userId, { active: 0, share_open: 0, remove_after: null });
-  logRole(guild, 'Personal rep role deactivated',
-    `<@${userId}> left **${guild.name}**, so their personal rep role was deactivated and unshared.`);
+  logRole(guild, 'FG role deactivated',
+    `<@${userId}> left **${guild.name}**, so their FG role was deactivated and unshared.`);
+}
+
+// --- FG role setup (ported from jonahxk8/guard) ---
+// Command surface is /fg + ,fg only. Eligibility to own = wearing the
+// server tag; server owner / admins (Manage Server) get overrides.
+// One OWNED FG role per member; several held (shared) roles are fine.
+export const MAX_AUTH_SHARERS = 5;
+export const FG_SHARE_TIMEOUT_MS = 5 * 60 * 1000;
+
+export function isFgAdmin(guild, member) {
+  if (!member) return false;
+  if (member.id === guild.ownerId) return true;
+  return Boolean(member.permissions?.has(PermissionFlagsBits.ManageGuild)
+    || member.permissions?.has(PermissionFlagsBits.Administrator));
+}
+
+export function parseFgColor(input) {
+  let hex = String(input ?? '').trim().toLowerCase();
+  if (hex.startsWith('0x')) hex = hex.slice(2);
+  else if (hex.startsWith('#')) hex = hex.slice(1);
+  if (/^[0-9a-f]{6}$/.test(hex)) return `#${hex}`;
+  if (/^[0-9a-f]{3}$/.test(hex)) {
+    return `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`;
+  }
+  return null;
+}
+
+export function splitColorTokens(input) {
+  return String(input ?? '').split(/[\s,]+/).map((t) => t.trim()).filter(Boolean);
+}
+
+function matchOneColor(tokens, start) {
+  const token = tokens[start]?.toLowerCase();
+  if (!token) return null;
+  if (token === 'holographic' || token === 'holo') return { holographic: true };
+  if (token === 'dominant') return { dominant: true };
+  if (token === 'random') {
+    return { hex: `#${Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, '0')}` };
+  }
+  const parsed = parseFgColor(token);
+  return parsed ? { hex: parsed } : null;
+}
+
+// One color = solid, two = gradient, holographic/dominant on their own,
+// random = random hex, clear/default = avatar color. >2 is an error.
+export function parseFgColorSpec(input) {
+  const tokens = splitColorTokens(input);
+  if (!tokens.length) return null;
+  if (tokens.length === 1 && ['clear', 'default', 'none'].includes(tokens[0].toLowerCase())) {
+    return { kind: 'dominant', primary: '', secondary: null };
+  }
+  const first = matchOneColor(tokens, 0);
+  if (!first) return null;
+  if (first.holographic) {
+    if (tokens.length > 1) return null;
+    return { kind: 'holographic', primary: HOLOGRAPHIC_COLORS.primary, secondary: HOLOGRAPHIC_COLORS.secondary };
+  }
+  if (first.dominant) {
+    if (tokens.length > 1) return null;
+    return { kind: 'dominant', primary: '', secondary: null };
+  }
+  const second = matchOneColor(tokens, 1);
+  if (second) {
+    if (second.holographic || second.dominant || tokens.length > 2) return null;
+    return { kind: 'gradient', primary: first.hex, secondary: second.hex };
+  }
+  if (tokens.length > 1) return null;
+  return { kind: 'solid', primary: first.hex, secondary: null };
+}
+
+export async function applyFgColor(guild, member, specInput) {
+  const choice = parseFgColorSpec(specInput);
+  if (!choice) {
+    throw new BotError('BAD_INPUT',
+      'Use one hex color, two for a gradient (e.g. ,fg color #ff0000 #0000ff), or random / holographic / dominant.');
+  }
+  let primary = choice.primary;
+  let note = null;
+  if (choice.kind === 'dominant') {
+    const avatarColor = await getMemberAvatarDominantColor(member).catch(() => null);
+    primary = avatarColor ?? DEFAULT_AVATAR_COLOR;
+    note = avatarColor
+      ? 'It matches your profile picture.'
+      : `The bot couldn't read your profile picture, so it used ${DEFAULT_AVATAR_COLOR} instead.`;
+  }
+  const result = await editPersonalRole(guild, member, {
+    color: primary, color2: choice.secondary,
+  });
+  return { ...result, choice: { ...choice, primary }, note };
+}
+
+export function fgBaseRoleId(guildId) {
+  return personalConfig(guildId).anchor_role_id ?? null;
+}
+
+export async function setFgBaseRole(guild, actor, role) {
+  if (!isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can set the FG base role.');
+  }
+  if (!role || role.id === guild.id || role.managed) {
+    throw new BotError('BAD_INPUT', "That role can't be the FG base role.");
+  }
+  if (getPersonalRoleByRoleId(guild.id, role.id)) {
+    throw new BotError('BAD_INPUT', "An FG role can't be the FG base role.");
+  }
+  upsertPersonalRoleConfig(guild.id, { anchor_role_id: role.id });
+  const me = guild.members.me;
+  const warning = me && me.roles.highest.position <= role.position
+    ? " Warning: move the bot's role above the base role, or FG roles may not sit under it."
+    : '';
+  logRole(guild, 'FG base role set',
+    `${personLabel(actor)} set <@&${role.id}> as the FG base role in **${guild.name}**. FG roles sit just under it.`);
+  return { role, warning };
+}
+
+// Slot rule: one owned FG role. Pure decision for tests.
+export function fgSlotDecision({ existing, targetIsSelf }) {
+  if (existing?.role_id && existing.active) {
+    return {
+      ok: false,
+      reason: targetIsSelf
+        ? 'You already own an FG role — use ,fg rename or ,fg remove first.'
+        : 'They already own an FG role — use ,fg remove first.',
+    };
+  }
+  return { ok: true };
+}
+
+export async function createFgRoleFor(guild, actor, target, name) {
+  const forSelf = actor.id === target.id;
+  if (!forSelf && !isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can create an FG role for someone else.');
+  }
+  if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot own an FG role.`);
+  const existing = getPersonalRole(guild.id, target.id);
+  const slot = fgSlotDecision({ existing, targetIsSelf: forSelf });
+  if (!slot.ok) throw new BotError('BAD_INPUT', slot.reason);
+  // Tag-wearer eligibility; admins may override for a named member.
+  if (!(isFgAdmin(guild, actor) && !forSelf)) await assertEligible(guild, target);
+  else if (!personalConfig(guild.id).enabled) {
+    throw new BotError('DISABLED', 'FG roles are turned off in this server. An admin can enable them in /config.');
+  }
+  const patch = {};
+  if (name) patch.name = name;
+  // Admin override for a non-qualifier: exempt from grace expiry.
+  if (!forSelf && isFgAdmin(guild, actor) && !qualifiesSync(guild.id, target.id, target)) {
+    patch.fg_exempt = 1;
+  }
+  const { role, settings } = await ensurePersonalRole(guild, target, patch);
+  if (!getFgMain(guild.id, target.id)) setFgMain(guild.id, target.id, target.id);
+  return { role, settings, forSelf };
+}
+
+export async function addExistingFgRole(guild, actor, role, target) {
+  if (!isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can add an existing role as an FG role.');
+  }
+  if (!role || role.id === guild.id || role.managed) {
+    throw new BotError('BAD_INPUT', "That role can't be an FG role.");
+  }
+  if (role.id === fgBaseRoleId(guild.id)) {
+    throw new BotError('BAD_INPUT', "The FG base role can't be an FG role itself.");
+  }
+  if (role.permissions?.has(PermissionFlagsBits.Administrator)) {
+    throw new BotError('BAD_INPUT', "That role has Administrator, so it can't be an FG role.");
+  }
+  const existingOwner = getPersonalRoleByRoleId(guild.id, role.id);
+  if (existingOwner) throw new BotError('BAD_INPUT', `<@&${role.id}> is already an FG role.`);
+  if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot own an FG role.`);
+  const existing = getPersonalRole(guild.id, target.id);
+  const slot = fgSlotDecision({ existing, targetIsSelf: actor.id === target.id });
+  if (!slot.ok) throw new BotError('BAD_INPUT', slot.reason);
+  const check = canManageRole(guild, role);
+  if (!check.ok) throw new BotError('ROLE_HIERARCHY', check.reason);
+  const alreadyHas = target.roles.cache.has(role.id);
+  if (!alreadyHas) {
+    markBotAction(guild.id, 'member-role', target.id);
+    await target.roles.add(role, `FG role added by ${actor.id} for ${target.id}`);
+  }
+  const settings = upsertPersonalRole(guild.id, target.id, {
+    role_id: role.id, name: role.name, active: 1, remove_after: null,
+    fg_exempt: qualifiesSync(guild.id, target.id, target) ? 0 : 1,
+    color: role.hexColor && role.hexColor !== '#000000' ? role.hexColor : existing?.color ?? null,
+  });
+  if (!getFgMain(guild.id, target.id)) setFgMain(guild.id, target.id, target.id);
+  logRole(guild, 'FG role added',
+    `${personLabel(actor)} made <@&${role.id}> ${personLabel(target)}'s FG role in **${guild.name}**.`);
+  return { role, settings };
+}
+
+// Which FG role a share/kick/members/auth command acts on: own first,
+// else the one authorised role; several + owns none = error naming them.
+export function resolveShareOwner({ ownOwnerId, authOwnerIds = [] }) {
+  if (ownOwnerId) return { ownerId: ownOwnerId };
+  const unique = [...new Set(authOwnerIds)];
+  if (unique.length === 1) return { ownerId: unique[0] };
+  if (unique.length > 1) return { error: 'multiple', ownerIds: unique };
+  return { error: 'none' };
+}
+
+export function shareableOwnerFor(guild, member) {
+  const own = getPersonalRole(guild.id, member.id);
+  const ownOwnerId = own?.role_id && own.active ? member.id : null;
+  const authOwnerIds = listPersonalAuthForUser(guild.id, member.id)
+    .map((row) => row.owner_id)
+    .filter((ownerId) => {
+      const row = getPersonalRole(guild.id, ownerId);
+      return row?.role_id && row.active;
+    });
+  const resolved = resolveShareOwner({ ownOwnerId, authOwnerIds });
+  if (resolved.error === 'multiple') {
+    const names = resolved.ownerIds.map((ownerId) => {
+      const row = getPersonalRole(guild.id, ownerId);
+      return row?.role_id ? `<@&${row.role_id}>` : 'an FG role';
+    }).join(', ');
+    throw new BotError('BAD_INPUT',
+      `You can share more than one FG role (${names}) and own none, so the bot can't pick one for you.`);
+  }
+  if (resolved.error === 'none') {
+    throw new BotError('NOT_FOUND',
+      "You don't have an FG role to share yet — wear the server tag and run ,fg create.");
+  }
+  return resolved.ownerId;
+}
+
+export function assertCanShareFg(guild, member, ownerId) {
+  if (member.id === ownerId || isFgAdmin(guild, member)) return;
+  const authed = listPersonalAuth(guild.id, ownerId).some((row) => row.user_id === member.id);
+  if (!authed) {
+    throw new BotError('MISSING_PERMISSION', "You aren't authorised to share that FG role.");
+  }
+}
+
+// Validate a share offer before posting it (FG offer flow).
+export function prepareShareOffer(guild, sharer, recipient) {
+  if (!recipient) throw new BotError('BAD_INPUT', 'Tell me who to share with: @mention, username, display name, or user ID.');
+  if (recipient.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(recipient)} is a bot/app and cannot hold a shared FG role.`);
+  const ownerId = isFgAdmin(guild, sharer) && !getPersonalRole(guild.id, sharer.id)?.role_id
+    && listPersonalAuthForUser(guild.id, sharer.id).length === 0
+    ? null : shareableOwnerFor(guild, sharer);
+  if (!ownerId) {
+    throw new BotError('NOT_FOUND', "You don't have an FG role to share yet — wear the server tag and run ,fg create.");
+  }
+  assertCanShareFg(guild, sharer, ownerId);
+  if (recipient.id === ownerId) throw new BotError('BAD_INPUT', 'That is their own FG role — they already have it.');
+  const settings = getPersonalRole(guild.id, ownerId);
+  if (!settings?.role_id || !settings.active) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
+  if (settings.remove_after) {
+    throw new BotError('BAD_INPUT', 'The owner is no longer repping the tag, so this role cannot be shared right now.');
+  }
+  if (!qualifiesSync(guild.id, recipient.id, recipient)) {
+    throw new BotError('NOT_ELIGIBLE',
+      `${personLabel(recipient)} can't hold an FG role yet. ${FG_QUALIFY_MESSAGE}`);
+  }
+  const shares = listPersonalShares(guild.id, ownerId);
+  if (shares.some((s) => s.user_id === recipient.id)) {
+    throw new BotError('BAD_INPUT', `${personLabel(recipient)} already holds that FG role.`);
+  }
+  const limit = tierForMember(guild.id, ownerId).perks.shareSlots;
+  if (shares.length >= limit) throw shareLimitError(guild.id, ownerId, limit);
+  const role = guild.roles.cache.get(settings.role_id);
+  if (!role) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
+  const owner = guild.members.cache.get(ownerId);
+  return { ownerId, owner, role, settings };
+}
+
+export async function acceptShareOffer(guild, ownerId, recipient, sharerId) {
+  // Re-check at click time: tag or earned VC perm required.
+  const { eligible } = await memberEligibility(guild, recipient);
+  if (!eligible) throw new BotError('NOT_ELIGIBLE', FG_QUALIFY_MESSAGE);
+  const settings = getPersonalRole(guild.id, ownerId);
+  if (!settings?.role_id || !settings.active) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
+  if (settings.remove_after) {
+    throw new BotError('BAD_INPUT', 'The owner is no longer repping the tag, so this role cannot be claimed.');
+  }
+  const shares = listPersonalShares(guild.id, ownerId);
+  if (shares.some((s) => s.user_id === recipient.id)) {
+    throw new BotError('BAD_INPUT', 'You already have this shared FG role.');
+  }
+  const limit = tierForMember(guild.id, ownerId).perks.shareSlots;
+  if (shares.length >= limit) throw shareLimitError(guild.id, ownerId, limit);
+  const role = await guild.roles.fetch(settings.role_id).catch(() => null);
+  if (!role) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
+  const hadMain = getFgMain(guild.id, recipient.id);
+  markBotAction(guild.id, 'member-role', recipient.id);
+  await recipient.roles.add(role, 'Accepted shared FG role');
+  addPersonalShare(guild.id, ownerId, recipient.id);
+  upsertPersonalRole(guild.id, ownerId, { share_open: 1 });
+  if (!hadMain) setFgMain(guild.id, recipient.id, ownerId);
+  const owner = guild.members.cache.get(ownerId);
+  logRole(guild, 'FG role shared',
+    `${personLabel(recipient)} accepted ${owner ? personLabel(owner) : `<@${ownerId}>`}'s FG role <@&${role.id}> in **${guild.name}**.`);
+  return { role, owner, hadMain: hadMain && hadMain !== ownerId ? hadMain : null, sharerId };
+}
+
+export async function kickFromFgRole(guild, actor, target) {
+  const ownerId = shareableOwnerFor(guild, actor);
+  assertCanShareFg(guild, actor, ownerId);
+  if (target.id === ownerId) throw new BotError('BAD_INPUT', "You can't kick the FG role owner.");
+  if (target.id === actor.id) throw new BotError('BAD_INPUT', 'Use ,fg drop to give back your own role.');
+  const settings = getPersonalRole(guild.id, ownerId);
+  const role = settings?.role_id ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
+  if (!role) throw new BotError('NOT_FOUND', 'That FG role no longer exists.');
+  const wasHolder = listPersonalShares(guild.id, ownerId).some((s) => s.user_id === target.id);
+  if (!wasHolder && !target.roles.cache.has(role.id)) {
+    throw new BotError('BAD_INPUT', `${personLabel(target)} doesn't have <@&${role.id}>.`);
+  }
+  removePersonalShare(guild.id, ownerId, target.id);
+  if (target.roles.cache.has(role.id)) {
+    markBotAction(guild.id, 'member-role', target.id);
+    await target.roles.remove(role, `FG role kicked by ${actor.id}`);
+  }
+  // Auth is kept; main repairs to own/next held role.
+  repairFgMain(guild, target);
+  logRole(guild, 'FG role kick',
+    `${personLabel(actor)} removed ${personLabel(target)} from the FG role <@&${role.id}> in **${guild.name}**.`);
+  return { role, ownerId };
+}
+
+export async function dropFgRole(guild, member, ownerIdHint = null) {
+  const held = listPersonalSharesForUser(guild.id, member.id)
+    .filter((s) => s.owner_id !== member.id);
+  if (!held.length) {
+    if (getPersonalRole(guild.id, member.id)?.role_id) {
+      throw new BotError('BAD_INPUT', "That's your own FG role — use ,fg remove to delete it.");
+    }
+    throw new BotError('NOT_FOUND', "You don't have a shared FG role to drop.");
+  }
+  const share = ownerIdHint ? held.find((s) => s.owner_id === ownerIdHint) : held[0];
+  if (!share) throw new BotError('NOT_FOUND', "You don't hold that FG role.");
+  const settings = getPersonalRole(guild.id, share.owner_id);
+  const role = settings?.role_id ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
+  removePersonalShare(guild.id, share.owner_id, member.id);
+  if (role && member.roles.cache.has(role.id)) {
+    markBotAction(guild.id, 'member-role', member.id);
+    await member.roles.remove(role, 'FG role dropped');
+  }
+  repairFgMain(guild, member);
+  logRole(guild, 'FG role dropped',
+    `${personLabel(member)} dropped the shared FG role ${role ? `<@&${role.id}>` : ''} in **${guild.name}**.`);
+  return { role, ownerId: share.owner_id, remaining: held.length - 1 };
+}
+
+export function repairFgMain(guild, member) {
+  const main = getFgMain(guild.id, member.id);
+  const heldOwners = listPersonalRoles(guild.id)
+    .filter((row) => row.role_id && row.active && member.roles.cache.has(row.role_id))
+    .map((row) => row.user_id);
+  if (main && heldOwners.includes(main)) return main;
+  const own = getPersonalRole(guild.id, member.id);
+  const next = own?.role_id && heldOwners.includes(member.id)
+    ? member.id : heldOwners.sort()[0] ?? null;
+  setFgMain(guild.id, member.id, next);
+  return next;
+}
+
+export function fgMembersList(guild, ownerId) {
+  const settings = getPersonalRole(guild.id, ownerId);
+  const role = settings?.role_id ? guild.roles.cache.get(settings.role_id) : null;
+  const holderIds = [ownerId, ...listPersonalShares(guild.id, ownerId).map((s) => s.user_id)];
+  const lines = holderIds.map((id) => {
+    const member = guild.members.cache.get(id);
+    const label = member ? personLabel(member) : `<@${id}>`;
+    return id === ownerId ? `${label} — Owner` : label;
+  });
+  return { role, lines, total: holderIds.length };
+}
+
+export function fgRoleList(guild) {
+  return listPersonalRoles(guild.id)
+    .filter((row) => row.role_id)
+    .map((row) => {
+      const role = guild.roles.cache.get(row.role_id);
+      const owner = guild.members.cache.get(row.user_id);
+      return {
+        ownerId: row.user_id,
+        roleText: role ? `<@&${role.id}>` : `Deleted role \`${row.role_id}\``,
+        ownerLabel: owner ? personLabel(owner) : `<@${row.user_id}>`,
+        active: Boolean(row.active),
+      };
+    });
+}
+
+export async function cleanupFgRoles(guild, actor) {
+  if (!isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can clean up FG roles.');
+  }
+  let removed = 0; let stale = 0; const failed = [];
+  for (const row of listPersonalRoles(guild.id)) {
+    if (!row.role_id) continue;
+    const role = guild.roles.cache.get(row.role_id);
+    if (!role) {
+      clearPersonalShares(guild.id, row.user_id);
+      clearPersonalAuth(guild.id, row.user_id);
+      clearFgMainsForOwner(guild.id, row.user_id);
+      upsertPersonalRole(guild.id, row.user_id, { role_id: null, active: 0, share_open: 0 });
+      stale += 1;
+      continue;
+    }
+    let ownerGone = false;
+    try {
+      const owner = await guild.members.fetch({ user: row.user_id, force: true });
+      ownerGone = owner === null;
+    } catch (error) {
+      // Only Unknown Member (10007) means the owner left; never delete
+      // on a transient fetch failure.
+      if (error?.code === 10007) ownerGone = true;
+      else continue;
+    }
+    if (ownerGone) {
+      const deleted = await role.delete('FG role owner left the server')
+        .then(() => true).catch(() => false);
+      if (!deleted) { failed.push(role.name); continue; }
+      clearPersonalShares(guild.id, row.user_id);
+      clearPersonalAuth(guild.id, row.user_id);
+      clearFgMainsForOwner(guild.id, row.user_id);
+      deletePersonalRole(guild.id, row.user_id);
+      removed += 1;
+    }
+  }
+  // Prune cross-role auth: an FG owner can only share their own role.
+  let prunedAuth = 0;
+  const owners = new Set(listPersonalRoles(guild.id).filter((r) => r.role_id).map((r) => r.user_id));
+  for (const row of listPersonalRoles(guild.id)) {
+    for (const auth of listPersonalAuth(guild.id, row.user_id)) {
+      if (owners.has(auth.user_id) && auth.user_id !== row.user_id) {
+        removePersonalAuth(guild.id, row.user_id, auth.user_id);
+        prunedAuth += 1;
+      }
+    }
+  }
+  logRole(guild, 'FG cleanup',
+    `${personLabel(actor)} cleaned up FG roles in **${guild.name}**: ${removed} owner-left removed, ${stale} stale entries, ${prunedAuth} stale authorisations${failed.length ? `, couldn't delete: ${failed.join(', ')}` : ''}.`);
+  return { removed, stale, prunedAuth, failed };
+}
+
+// Auth sharers: max 5, owner never counts / can't be removed, an FG
+// owner can't be authed for another role, non-owner authed for one role
+// at a time (moving needs confirmation — handled by caller via needsMove).
+export function authAddDecision({ ownerId, targetId, targetOwnsFg, currentAuth, existingAuthOwnerId }) {
+  if (targetId === ownerId) return { ok: false, reason: 'already-owner' };
+  if (targetOwnsFg) return { ok: false, reason: 'owns-fg' };
+  if (currentAuth.some((row) => row.user_id === targetId)) return { ok: false, reason: 'already-authed' };
+  if (currentAuth.length >= MAX_AUTH_SHARERS) return { ok: false, reason: 'full' };
+  if (existingAuthOwnerId && existingAuthOwnerId !== ownerId) {
+    return { ok: false, reason: 'needs-move', fromOwnerId: existingAuthOwnerId };
+  }
+  return { ok: true };
+}
+
+export function prepareAuthAdd(guild, actor, target) {
+  if (!qualifiesSync(guild.id, target.id, target)) {
+    throw new BotError('NOT_ELIGIBLE',
+      `${personLabel(target)} can't be authorised yet. ${FG_QUALIFY_MESSAGE}`);
+  }
+  const ownerId = shareableOwnerFor(guild, actor);
+  if (actor.id !== ownerId && !isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or an admin can authorise sharers.');
+  }
+  const targetOwns = getPersonalRole(guild.id, target.id);
+  const decision = authAddDecision({
+    ownerId, targetId: target.id,
+    targetOwnsFg: Boolean(targetOwns?.role_id && targetOwns.active),
+    currentAuth: listPersonalAuth(guild.id, ownerId),
+    existingAuthOwnerId: listPersonalAuthForUser(guild.id, target.id)[0]?.owner_id ?? null,
+  });
+  return { ownerId, decision };
+}
+
+export function applyAuthAdd(guild, actor, target, ownerId, { move = false } = {}) {
+  if (move) {
+    for (const row of listPersonalAuthForUser(guild.id, target.id)) {
+      removePersonalAuth(guild.id, row.owner_id, target.id);
+    }
+  }
+  addPersonalAuth(guild.id, ownerId, target.id);
+  const settings = getPersonalRole(guild.id, ownerId);
+  logRole(guild, 'FG auth added',
+    `${personLabel(actor)} authorised ${personLabel(target)} to share the FG role ${settings?.role_id ? `<@&${settings.role_id}>` : ''} in **${guild.name}**.`);
+  return listPersonalAuth(guild.id, ownerId);
+}
+
+export function removeAuthSharer(guild, actor, target) {
+  const ownerId = shareableOwnerFor(guild, actor);
+  if (actor.id !== ownerId && !isFgAdmin(guild, actor)) {
+    throw new BotError('MISSING_PERMISSION', 'Only the FG role owner or an admin can remove authorised sharers.');
+  }
+  if (target.id === ownerId) {
+    throw new BotError('BAD_INPUT', "The FG role owner can't be removed from sharing their own role.");
+  }
+  const removed = removePersonalAuth(guild.id, ownerId, target.id);
+  if (!removed) throw new BotError('NOT_FOUND', `${personLabel(target)} isn't authorised to share that FG role.`);
+  logRole(guild, 'FG auth removed',
+    `${personLabel(actor)} removed ${personLabel(target)}'s permission to share an FG role in **${guild.name}**.`);
+  return { ownerId };
+}
+
+export function authList(guild, actor, roleIdHint = null) {
+  let ownerId;
+  if (roleIdHint) {
+    const row = getPersonalRoleByRoleId(guild.id, roleIdHint);
+    if (!row) throw new BotError('NOT_FOUND', "That isn't an FG role.");
+    ownerId = row.user_id;
+  } else {
+    ownerId = shareableOwnerFor(guild, actor);
+  }
+  const settings = getPersonalRole(guild.id, ownerId);
+  const role = settings?.role_id ? guild.roles.cache.get(settings.role_id) : null;
+  const owner = guild.members.cache.get(ownerId);
+  const lines = [`Owner: ${owner ? personLabel(owner) : `<@${ownerId}>`}`];
+  for (const row of listPersonalAuth(guild.id, ownerId)) {
+    const member = guild.members.cache.get(row.user_id);
+    lines.push(member ? personLabel(member) : `<@${row.user_id}>`);
+  }
+  return { ownerId, role, lines };
 }

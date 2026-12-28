@@ -15,14 +15,16 @@ const { ownsConfigPanel, parsePanelCustomId } = await import('../src/panel.js');
 const { ensureRepRole } = await import('../src/repRewards.js');
 const { CATEGORIES } = await import('../src/commands/config.js');
 
-test('prefix parser handles ,rr commands and ignores others', () => {
-  assert.deepEqual(parsePrefixCommand(',rr name Cool Role'),
-    { command: 'rr', sub: 'name', rest: 'Cool Role', args: ['Cool', 'Role'] });
-  assert.equal(parsePrefixCommand(',rr').sub, 'view');
-  assert.equal(parsePrefixCommand(',reprole share').sub, 'share');
+test('prefix parser handles ,fg commands and ignores others (no rr)', () => {
+  assert.deepEqual(parsePrefixCommand(',fg rename Cool Role'),
+    { command: 'fg', sub: 'rename', rest: 'Cool Role', args: ['Cool', 'Role'] });
+  assert.equal(parsePrefixCommand(',fg').sub, 'view');
+  assert.equal(parsePrefixCommand(',main Cool Role').sub, 'main');
+  assert.equal(parsePrefixCommand(',rr create'), null);
+  assert.equal(parsePrefixCommand(',reprole share'), null);
   assert.equal(parsePrefixCommand(',ban @x'), null);
-  assert.equal(parsePrefixCommand('rr share'), null);
-  assert.equal(parsePrefixCommand(',rr color #FF66AA').rest, '#FF66AA');
+  assert.equal(parsePrefixCommand('fg share'), null);
+  assert.equal(parsePrefixCommand(',fg color #FF66AA').rest, '#FF66AA');
 });
 
 test('personal role eligibility requires wearing the tag', () => {

@@ -156,7 +156,7 @@ export async function execute(interaction, client) {
       files: [file],
       embeds: [bleedEmbed(client, {
         title: 'Config export',
-        summary: `Settings for **${guild.name}**: tag, rep/voice, personal roles, icon cycler, guard allowlist, and saved setting groups. No tokens or secrets, and no guard snapshot. Import it anywhere with /backup import — role/channel IDs that do not exist there are dropped.`,
+        summary: `Settings for **${guild.name}**: tag, rep/voice, FG roles, icon cycler, guard allowlist, and saved setting groups. No tokens or secrets, and no guard snapshot. Import it anywhere with /backup import — role/channel IDs that do not exist there are dropped.`,
         accent: colors.info,
         footer: guild.name,
       })],

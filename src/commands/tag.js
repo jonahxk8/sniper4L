@@ -15,7 +15,7 @@ import {
   getTagConfig, getTagMember, listMilestoneGrants, tagAnnouncementChannelId, upsertTagConfig,
 } from '../database.js';
 import { bleedEmbed, personLabel, resolveMember } from '../bleed.js';
-import { leaderboard, milestoneDue, streakDays, tierForMember, totalDays, weeklyTop } from '../streaks.js';
+import { milestoneDue, streakDays, tierForMember, totalDays, windowTop } from '../streaks.js';
 import { badgeName, parseBadgeHash, readPrimaryGuild, primaryGuildState } from '../guildTag.js';
 import { checkManageGuild, canManageRole } from '../permissions.js';
 import { BotError } from '../errors.js';
@@ -23,6 +23,9 @@ import { colors, makeEmbed, normalizeHex, parseEmbedColor } from '../ui.js';
 import { reconcileGuild } from '../tagReconcile.js';
 import { ownsTagPanel } from '../panel.js';
 import { logEvent } from '../logs.js';
+import { DEFAULT_RANK_BADGES, pageButtons, parsePageDays } from '../fgActivity.js';
+import { LEADERBOARD_DIVIDER } from '../bleed.js';
+import { messageEmbed } from '../ui.js';
 
 export const data = new SlashCommandBuilder()
   .setName('tag')
@@ -186,42 +189,29 @@ async function showStatus(interaction, client) {
   });
 }
 
-async function showLeaderboard(interaction, client) {
-  const guild = interaction.guild;
+export function tagLeaderboardEmbed(client, guild, days) {
   const nameFor = (userId) => {
     const cached = guild.members.cache.get(userId);
     return cached ? personLabel(cached) : `<@${userId}>`;
   };
-  const top = leaderboard(guild.id, { limit: 10 });
-  const weekly = weeklyTop(guild.id, { limit: 10 });
-  const streakLines = top.map((row, index) => {
+  const rows = windowTop(guild.id, days, { limit: 10 });
+  const lines = rows.map((row, index) => {
     const tier = tierForMember(guild.id, row.userId);
-    return `${index + 1}. ${nameFor(row.userId)} — **${row.streakDays}d** streak · ${row.totalDays}d total · ${tier.name}`;
+    return `${DEFAULT_RANK_BADGES[index]} ${nameFor(row.userId)} - **${row.windowDays}d** repping · ${row.streakDays}d streak · ${row.totalDays}d total · ${tier.name}`;
   });
-  const weeklyLines = weekly.map((row, index) =>
-    `${index + 1}. ${nameFor(row.userId)} — **${Math.floor(row.weeklyDays)}d** this week · ${row.totalDays}d total`);
+  return bleedEmbed(client, {
+    title: 'Rep Leaderboard',
+    summary: lines.length ? `${LEADERBOARD_DIVIDER}\n${lines.join('\n')}` : 'No activity yet.',
+    footerText: days === 1 ? 'Last 1 day' : `Last ${days} days`,
+  });
+}
+
+async function showLeaderboard(interaction, client, days = 7) {
   await interaction.reply({
     allowedMentions: { parse: [] },
-    embeds: [bleedEmbed(client, {
-      title: 'Rep leaderboard',
-      summary: top.length
-        ? `Longest current tag streaks in **${guild.name}**. Keep wearing the tag to climb.`
-        : `Nobody is wearing the **${guild.name}** tag yet, so there is no streak to rank.`,
-      accent: accentFromConfig(getTagConfig(guild.id)),
-      fields: [
-        {
-          name: 'Current streak — top 10',
-          value: streakLines.length ? streakLines.join('\n').slice(0, 1024) : 'No current streaks.',
-          inline: false,
-        },
-        {
-          name: 'Weekly top',
-          value: weeklyLines.length ? weeklyLines.join('\n').slice(0, 1024) : 'No one wore the tag this week.',
-          inline: false,
-        },
-      ],
-      footer: `${guild.name} | Rep streaks`,
-    })],
+    embeds: [tagLeaderboardEmbed(client, interaction.guild, days)],
+    components: [pageButtons('tag:lb', interaction.user.id, days)],
+    ephemeral: true,
   });
 }
 
@@ -269,9 +259,26 @@ export async function handleTagComponent(interaction, client) {
   const parts = interaction.customId.split(':');
   if (parts.length < 4) return;
   const [, guildId, ownerId, action] = parts;
+  if (guildId === 'lb') {
+    // tag:lb:<userId>:<days> — page buttons, invoker only.
+    if (ownerId !== interaction.user.id) {
+      await interaction.reply({
+        embeds: [messageEmbed("This leaderboard isn't yours — run /tag leaderboard to get your own.")],
+        ephemeral: true,
+      });
+      return;
+    }
+    const days = parsePageDays(action, 7);
+    await interaction.update({
+      embeds: [tagLeaderboardEmbed(client, interaction.guild, days)],
+      components: [pageButtons('tag:lb', interaction.user.id, days)],
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
   if (guildId !== interaction.guildId) return;
   if (ownerId !== interaction.user.id) {
-    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Panel not owned', description: 'Only the user who opened this panel can use it.', accent: colors.warning })], ephemeral: true });
+    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Panel not owned', description: 'Only the user who opened this panel can use it.' })], ephemeral: true });
     return;
   }
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {

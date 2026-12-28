@@ -66,25 +66,149 @@ function normalizeGuardModules(saved) {
   return modules;
 }
 
+// Phase 3 sub-toggles: finer than modules. Defaults all ON, so existing
+// guilds keep exactly their current behavior on upgrade.
+export const GUARD_SUBTOGGLES = Object.freeze({
+  channels: Object.freeze([
+    { value: 'create', label: 'Channel creates' },
+    { value: 'delete', label: 'Channel deletes' },
+    { value: 'update', label: 'Channel edits' },
+    { value: 'overwrites', label: 'Permission overwrites' },
+  ]),
+  roles: Object.freeze([
+    { value: 'create', label: 'Role creates' },
+    { value: 'delete', label: 'Role deletes' },
+    { value: 'update', label: 'Role edits' },
+    { value: 'dangerousGrants', label: 'Dangerous permission grants' },
+  ]),
+  guild: Object.freeze([
+    { value: 'name', label: 'Server name' },
+    { value: 'icon', label: 'Server icon' },
+    { value: 'vanity', label: 'Vanity URL' },
+    { value: 'banner', label: 'Banner / splash' },
+    { value: 'description', label: 'Description' },
+    { value: 'other', label: 'Other server settings' },
+  ]),
+  emojis: Object.freeze([
+    { value: 'create', label: 'Emoji creates' },
+    { value: 'delete', label: 'Emoji deletes' },
+    { value: 'update', label: 'Emoji edits' },
+  ]),
+  stickers: Object.freeze([
+    { value: 'create', label: 'Sticker creates' },
+    { value: 'delete', label: 'Sticker deletes' },
+    { value: 'update', label: 'Sticker edits' },
+  ]),
+  webhooks: Object.freeze([
+    { value: 'create', label: 'Webhook creates' },
+    { value: 'delete', label: 'Webhook deletes' },
+    { value: 'update', label: 'Webhook edits' },
+  ]),
+});
+export const GUARD_SUB_DEFAULTS = Object.freeze(Object.fromEntries(
+  Object.entries(GUARD_SUBTOGGLES).map(([mod, subs]) => [
+    mod, Object.freeze(Object.fromEntries(subs.map((x) => [x.value, true]))),
+  ]),
+));
+function normalizeGuardSub(saved) {
+  const sub = {};
+  for (const [mod, subs] of Object.entries(GUARD_SUBTOGGLES)) {
+    sub[mod] = { ...GUARD_SUB_DEFAULTS[mod] };
+    if (saved?.[mod] && typeof saved[mod] === 'object') {
+      for (const { value } of subs) {
+        if (saved[mod][value] !== undefined) sub[mod][value] = Boolean(saved[mod][value]);
+      }
+    }
+  }
+  return sub;
+}
+const idList = (v) => (Array.isArray(v)
+  ? [...new Set(v.filter((id) => typeof id === 'string' && id))].slice(0, 100) : []);
+
+// Presets. Strict = everything on (the pre-phase-3 default, so existing
+// guilds read as Strict/Custom, never silently weakened). Standard relaxes
+// cosmetic edits. Light guards only name/vanity/dangerous roles + deletes.
+function presetShape({ modulesOff = [], subOff = {} } = {}) {
+  const modules = { ...GUARD_MODULE_DEFAULTS };
+  for (const m of modulesOff) modules[m] = false;
+  const sub = normalizeGuardSub(null);
+  for (const [mod, offs] of Object.entries(subOff)) {
+    for (const key of offs) if (key in sub[mod]) sub[mod][key] = false;
+  }
+  return { modules, sub };
+}
+export const GUARD_PRESETS = Object.freeze({
+  light: Object.freeze({
+    label: 'Light',
+    description: 'Only server name, vanity, dangerous roles, and deletes are guarded.',
+    ...presetShape({ subOff: {
+      channels: ['create', 'update', 'overwrites'],
+      roles: ['create', 'update'],
+      guild: ['icon', 'banner', 'description', 'other'],
+      emojis: ['create', 'update'],
+      stickers: ['create', 'update'],
+      webhooks: ['create', 'update'],
+    } }),
+  }),
+  standard: Object.freeze({
+    label: 'Standard',
+    description: 'Everything guarded except emoji/sticker/webhook edits and minor server settings.',
+    ...presetShape({ subOff: {
+      guild: ['other'],
+      emojis: ['update'],
+      stickers: ['update'],
+      webhooks: ['update'],
+    } }),
+  }),
+  strict: Object.freeze({
+    label: 'Strict',
+    description: 'Everything guarded (the original default).',
+    ...presetShape(),
+  }),
+});
+export function guardPresetName(settings) {
+  for (const [name, preset] of Object.entries(GUARD_PRESETS)) {
+    if (JSON.stringify(settings.modules) === JSON.stringify(preset.modules)
+      && JSON.stringify(normalizeGuardSub(settings.sub)) === JSON.stringify(preset.sub)) return name;
+  }
+  return 'custom';
+}
+export function applyGuardPreset(guildId, name) {
+  const preset = GUARD_PRESETS[name];
+  if (!preset) throw new BotError('BAD_INPUT', `Unknown guard preset: ${name}. Use light, standard, or strict.`);
+  return setGuardSettings(guildId, {
+    modules: { ...preset.modules },
+    sub: JSON.parse(JSON.stringify(preset.sub)),
+  });
+}
+
 export function guardSettings(guildId) {
   const saved = getGuildSetting(guildId, 'guard', null) ?? {};
-  return {
-    trustedBots: Array.isArray(saved.trustedBots)
-      ? [...new Set(saved.trustedBots.filter((id) => typeof id === 'string' && id))]
-      : [],
+  const settings = {
+    trustedBots: idList(saved.trustedBots),
     dryRun: Boolean(saved.dryRun),
     panicUntil: Number.isFinite(saved.panicUntil) && saved.panicUntil > 0 ? saved.panicUntil : null,
     modules: normalizeGuardModules(saved.modules),
+    sub: normalizeGuardSub(saved.sub),
+    ignoredChannels: idList(saved.ignoredChannels),
+    ignoredCategories: idList(saved.ignoredCategories),
+    ignoredRoles: idList(saved.ignoredRoles),
+    trustedRoles: idList(saved.trustedRoles),
+    logUnguarded: Boolean(saved.logUnguarded),
   };
+  settings.preset = guardPresetName(settings);
+  return settings;
 }
 
 export function setGuardSettings(guildId, patch = {}) {
   const current = guardSettings(guildId);
+  const mergedSub = patch.sub !== undefined
+    ? normalizeGuardSub(Object.fromEntries(Object.keys(GUARD_SUBTOGGLES).map((mod) => [
+      mod, { ...current.sub[mod], ...(patch.sub?.[mod] ?? {}) },
+    ])))
+    : current.sub;
   const next = {
-    trustedBots: patch.trustedBots !== undefined
-      ? [...new Set((Array.isArray(patch.trustedBots) ? patch.trustedBots : [])
-        .filter((id) => typeof id === 'string' && id))]
-      : current.trustedBots,
+    trustedBots: patch.trustedBots !== undefined ? idList(patch.trustedBots) : current.trustedBots,
     dryRun: patch.dryRun !== undefined ? Boolean(patch.dryRun) : current.dryRun,
     panicUntil: patch.panicUntil !== undefined
       ? (Number.isFinite(patch.panicUntil) && patch.panicUntil > 0 ? patch.panicUntil : null)
@@ -92,20 +216,69 @@ export function setGuardSettings(guildId, patch = {}) {
     modules: patch.modules !== undefined
       ? normalizeGuardModules({ ...current.modules, ...(patch.modules ?? {}) })
       : current.modules,
+    sub: mergedSub,
+    ignoredChannels: patch.ignoredChannels !== undefined ? idList(patch.ignoredChannels) : current.ignoredChannels,
+    ignoredCategories: patch.ignoredCategories !== undefined ? idList(patch.ignoredCategories) : current.ignoredCategories,
+    ignoredRoles: patch.ignoredRoles !== undefined ? idList(patch.ignoredRoles) : current.ignoredRoles,
+    trustedRoles: patch.trustedRoles !== undefined ? idList(patch.trustedRoles) : current.trustedRoles,
+    logUnguarded: patch.logUnguarded !== undefined ? Boolean(patch.logUnguarded) : current.logUnguarded,
   };
   setGuildSetting(guildId, 'guard', next);
-  return next;
+  return { ...next, preset: guardPresetName(next) };
 }
 
 export function isGuardModuleEnabled(guildId, module) {
   return guardSettings(guildId).modules[module] === true;
 }
-
+export function isGuardSubEnabled(guildId, module, sub) {
+  const settings = guardSettings(guildId);
+  return settings.modules[module] === true && settings.sub[module]?.[sub] !== false;
+}
 export function setGuardModuleEnabled(guildId, module, enabled) {
   if (!GUARD_MODULES.some((m) => m.value === module)) {
     throw new BotError('BAD_INPUT', `Unknown guard module: ${module}.`);
   }
   return setGuardSettings(guildId, { modules: { [module]: Boolean(enabled) } });
+}
+export function setGuardSubEnabled(guildId, module, sub, enabled) {
+  if (!GUARD_SUBTOGGLES[module]?.some((x) => x.value === sub)) {
+    throw new BotError('BAD_INPUT', `Unknown guard setting: ${module}.${sub}.`);
+  }
+  return setGuardSettings(guildId, { sub: { [module]: { [sub]: Boolean(enabled) } } });
+}
+
+// Pure scope decision: is this action guarded at all, before actor checks?
+// Returns { guarded, reason } — reason names the toggle/exemption that
+// made it unguarded, for the quiet DB log.
+export function guardScope({ settings, module, sub = null, channelId = null, parentId = null, roleId = null } = {}) {
+  const s = settings ?? {};
+  if (channelId && (s.ignoredChannels ?? []).includes(channelId)) {
+    return { guarded: false, reason: 'ignored channel' };
+  }
+  if (parentId && (s.ignoredCategories ?? []).includes(parentId)) {
+    return { guarded: false, reason: 'ignored category' };
+  }
+  if (channelId && (s.ignoredCategories ?? []).includes(channelId)) {
+    return { guarded: false, reason: 'ignored category' };
+  }
+  if (roleId && (s.ignoredRoles ?? []).includes(roleId)) {
+    return { guarded: false, reason: 'ignored role' };
+  }
+  if (s.modules?.[module] === false) return { guarded: false, reason: `${module} module off` };
+  if (sub && s.sub?.[module]?.[sub] === false) {
+    return { guarded: false, reason: `${module}.${sub} off` };
+  }
+  return { guarded: true, reason: null };
+}
+
+// Quiet DB-only record for unguarded actions (toggleable, default off).
+function logUnguarded(client, guild, what, reason) {
+  if (!guardSettings(guild.id).logUnguarded) return;
+  logEvent(client, guild, 'guard', {
+    title: 'Guard (unguarded)',
+    summary: `${what} in **${guild.name}** was not guarded (${reason}), so nothing was reverted.`,
+    action: 'guard:unguarded', details: { reason }, dbOnly: true,
+  });
 }
 
 export function isPanicActive(guildId, now = Date.now()) {
@@ -207,7 +380,11 @@ function isAllowed(config, userId, guild = null) {
   // Panic suspends the allowlist and trusted bots (owner/bot only).
   if (guildId && isPanicActive(guildId)) return false;
   if (config?.allowlist?.includes(userId)) return true;
-  return Boolean(guildId && guardSettings(guildId).trustedBots.includes(userId));
+  if (!guildId) return false;
+  const settings = guardSettings(guildId);
+  if (settings.trustedBots.includes(userId)) return true;
+  const member = guild?.members?.cache?.get(userId);
+  return Boolean(member && settings.trustedRoles.some((id) => member.roles?.cache?.has(id)));
 }
 
 // Pure guard decision. Unverified actors are reverted (Jiah's explicit rule),
@@ -217,13 +394,15 @@ function isAllowed(config, userId, guild = null) {
 // guild owner, configured owner, and this bot pass).
 export function guardDecision({
   actorId, botId, guildOwnerId, configuredOwnerId, allowlist = [],
-  trustedBots = [], panic = false, panicActive = false, selfAction = false,
+  trustedBots = [], trustedRoles = [], actorRoleIds = [],
+  panic = false, panicActive = false, selfAction = false,
 }) {
   if (selfAction || (actorId && actorId === botId)) return 'bot';
   if (!actorId) return 'revert-unverified';
   if (actorId === guildOwnerId || actorId === configuredOwnerId) return 'allow';
   if (panic || panicActive) return 'revert';
   if (allowlist.includes(actorId) || trustedBots.includes(actorId)) return 'allow';
+  if (trustedRoles.some((id) => actorRoleIds.includes(id))) return 'allow';
   return 'revert';
 }
 
@@ -238,6 +417,9 @@ function decide(guild, config, actorId, kind, targetId) {
     actorId, botId: guild.members.me?.id, guildOwnerId: guild.ownerId,
     configuredOwnerId: OWNER_ID, allowlist: config.allowlist,
     trustedBots: settings.trustedBots,
+    trustedRoles: settings.trustedRoles,
+    actorRoleIds: actorId
+      ? [...(guild.members.cache.get(actorId)?.roles?.cache?.keys() ?? [])] : [],
     panic: Boolean(settings.panicUntil && settings.panicUntil > Date.now()),
     selfAction: isSelfAction(guild, kind, targetId),
   });
@@ -541,7 +723,8 @@ function editableChannelData(saved, snapshot) {
   }, saved);
 }
 
-async function restoreChannel(client, guild, config, channel, saved, meta = {}) {
+async function restoreChannel(client, guild, config, channel, savedInput, meta = {}) {
+  const saved = meta.partialSaved ?? savedInput;
   if (!guild.members.me?.permissions.has(PermissionFlagsBits.ManageChannels)) {
     throw new Error('Missing permission: Manage Channels.');
   }
@@ -589,21 +772,54 @@ async function restoreChannel(client, guild, config, channel, saved, meta = {}) 
   return created;
 }
 
-async function handleChannel(client, channel, action) {
+function acceptChannelBaseline(config, channel, action) {
+  const savedOff = getSnapshotForChannel(config, channel.id);
+  const currentOff = action === 'delete' ? null : serializeChannel(channel);
+  const baselineIdOff = savedOff?.id ?? channel.id;
+  const entryOff = currentOff
+    ? { ...currentOff, id: baselineIdOff, parentId: savedOff?.parentId ?? currentOff.parentId } : null;
+  upsertGuardConfig(channel.guild.id, { channel_snapshot: updateChannelSnapshot(config, baselineIdOff, entryOff) });
+}
+
+async function handleChannel(client, channel, action, oldChannel = null) {
   const guild = channel.guild;
   const eventTime = Date.now();
   if (!guild || !guardRecognizesChannelType(channel.type)) return;
   const config = getGuardConfig(guild.id);
   if (!config?.enabled) return;
-  if (!isGuardModuleEnabled(guild.id, 'channels')) {
-    // Module off: no revert, no DM/log; accept into baseline silently.
-    const savedOff = getSnapshotForChannel(config, channel.id);
-    const currentOff = action === 'delete' ? null : serializeChannel(channel);
-    const baselineIdOff = savedOff?.id ?? channel.id;
-    const entryOff = currentOff
-      ? { ...currentOff, id: baselineIdOff, parentId: savedOff?.parentId ?? currentOff.parentId } : null;
-    upsertGuardConfig(guild.id, { channel_snapshot: updateChannelSnapshot(config, baselineIdOff, entryOff) });
-    return;
+  const settings = guardSettings(guild.id);
+  const savedAtStart = getSnapshotForChannel(config, channel.id);
+  const parentId = channel.parentId ?? savedAtStart?.parentId ?? oldChannel?.parentId ?? null;
+  // Update split: overwrites vs everything else, so each sub-toggle bites.
+  let guardedOther = true;
+  let guardedOverwrites = true;
+  if (action === 'update') {
+    const before = oldChannel ? serializeChannel(oldChannel) : savedAtStart;
+    const after = serializeChannel(channel);
+    const overwriteChanged = JSON.stringify(before?.permissionOverwrites ?? [])
+      !== JSON.stringify(after?.permissionOverwrites ?? []);
+    const otherFields = ['name', 'parentId', 'position', 'topic', 'nsfw',
+      'rateLimitPerUser', 'bitrate', 'userLimit', 'rtcRegion', 'videoQualityMode'];
+    const otherChanged = !before || otherFields.some((f) => before[f] !== after?.[f]);
+    guardedOther = otherChanged && isGuardSubEnabled(guild.id, 'channels', 'update');
+    guardedOverwrites = overwriteChanged && isGuardSubEnabled(guild.id, 'channels', 'overwrites');
+    const ignored = guardScope({ settings, module: 'channels', channelId: channel.id, parentId });
+    if (!ignored.guarded || (!guardedOther && !guardedOverwrites)) {
+      acceptChannelBaseline(config, channel, action);
+      logUnguarded(client, guild, `A channel edit (**${channel.name}**)`,
+        ignored.guarded ? 'channel edit/overwrite toggles off' : ignored.reason);
+      return;
+    }
+  } else {
+    const scope = guardScope({
+      settings, module: 'channels', sub: action, channelId: channel.id, parentId,
+    });
+    if (!scope.guarded) {
+      // Unguarded: no revert, no DM; accept into baseline silently.
+      acceptChannelBaseline(config, channel, action);
+      logUnguarded(client, guild, `A channel ${action} (**${channel.name}**)`, scope.reason);
+      return;
+    }
   }
   const lockKey = `${guild.id}:${action}:${channel.id}`;
   if (GUARD_LOCKS.has(lockKey)) return;
@@ -717,7 +933,26 @@ async function handleChannel(client, channel, action) {
       });
       return;
     }
-    await restoreChannel(client, guild, latestConfig, channel, saved, { actorId, notify: false });
+    const currentNow = serializeChannel(channel);
+    const partialSaved = {
+      ...saved,
+      // Unguarded parts keep their new values (and join the baseline).
+      ...(guardedOther ? {} : {
+        name: currentNow.name, parentId: currentNow.parentId, position: currentNow.position,
+        topic: currentNow.topic, nsfw: currentNow.nsfw,
+        rateLimitPerUser: currentNow.rateLimitPerUser, bitrate: currentNow.bitrate,
+        userLimit: currentNow.userLimit, rtcRegion: currentNow.rtcRegion,
+        videoQualityMode: currentNow.videoQualityMode,
+      }),
+      ...(guardedOverwrites ? {} : { permissionOverwrites: currentNow.permissionOverwrites }),
+    };
+    await restoreChannel(client, guild, latestConfig, channel, saved, { actorId, notify: false, partialSaved });
+    if (!guardedOther || !guardedOverwrites) {
+      const latest2 = getGuardConfig(guild.id);
+      upsertGuardConfig(guild.id, {
+        channel_snapshot: updateChannelSnapshot(latest2, saved.id, { ...partialSaved, id: saved.id }),
+      });
+    }
     await notifyOwner(client, guild, null, {
       title: 'Channel Antinuke', actorId, what, target,
       actionTaken: `Restored channel **${saved.name}** to its saved baseline settings (name, topic, position, and permission overwrites).`,
@@ -743,27 +978,36 @@ export function handleChannelDelete(client, channel) {
   return handleChannel(client, channel, 'delete');
 }
 
-export function handleChannelUpdate(client, _oldChannel, newChannel) {
-  return handleChannel(client, newChannel, 'update');
+export function handleChannelUpdate(client, oldChannel, newChannel) {
+  return handleChannel(client, newChannel, 'update', oldChannel);
 }
 
 // --- Guild (server) settings restore, shared by guard + panic ---
-function buildGuildRestore(guild, config) {
+export const GUILD_FIELD_SUBS = Object.freeze({
+  name: 'name', icon: 'icon', description: 'description', banner: 'banner',
+  splash: 'banner', afkChannelId: 'other', afkTimeout: 'other',
+  systemChannelId: 'other', rulesChannelId: 'other',
+  publicUpdatesChannelId: 'other', verificationLevel: 'other',
+  explicitContentFilter: 'other', defaultMessageNotifications: 'other',
+  preferredLocale: 'other', vanityURLCode: 'vanity',
+});
+function buildGuildRestore(guild, config, onlySubs = null) {
+  const wanted = (sub) => !onlySubs || onlySubs.has(sub);
   const savedGuild = config.snapshot?.guild ?? null;
   const changes = [];
   const edit = {};
-  if (config.server_name && guild.name !== config.server_name) {
+  if (wanted('name') && config.server_name && guild.name !== config.server_name) {
     edit.name = config.server_name; changes.push('server name');
   }
   if (savedGuild) {
     for (const field of ['description', 'afkChannelId', 'afkTimeout', 'systemChannelId',
       'rulesChannelId', 'publicUpdatesChannelId', 'verificationLevel',
       'explicitContentFilter', 'defaultMessageNotifications', 'preferredLocale']) {
-      if (guild[field] !== savedGuild[field]) { edit[field] = savedGuild[field]; changes.push(field); }
+      if (wanted(GUILD_FIELD_SUBS[field]) && guild[field] !== savedGuild[field]) { edit[field] = savedGuild[field]; changes.push(field); }
     }
-    if (guild.icon !== savedGuild.icon) { edit.icon = savedGuild.iconUrl ?? null; changes.push('server icon'); }
-    if (guild.banner !== savedGuild.banner) { edit.banner = savedGuild.bannerUrl ?? null; changes.push('server banner'); }
-    if (guild.splash !== savedGuild.splash) { edit.splash = savedGuild.splashUrl ?? null; changes.push('invite splash'); }
+    if (wanted('icon') && guild.icon !== savedGuild.icon) { edit.icon = savedGuild.iconUrl ?? null; changes.push('server icon'); }
+    if (wanted('banner') && guild.banner !== savedGuild.banner) { edit.banner = savedGuild.bannerUrl ?? null; changes.push('server banner'); }
+    if (wanted('banner') && guild.splash !== savedGuild.splash) { edit.splash = savedGuild.splashUrl ?? null; changes.push('invite splash'); }
   }
   return { edit, changes };
 }
@@ -771,8 +1015,8 @@ function buildGuildRestore(guild, config) {
 // Applies the baseline guild edit + vanity. Returns { changes, vanityChanged }.
 // On a full-edit failure (e.g. an expired icon/banner URL) retries with the
 // core fields only, so one bad image cannot block the rest of the restore.
-async function applyGuildRestore(client, guild, config, currentVanity) {
-  const { edit, changes } = buildGuildRestore(guild, config);
+async function applyGuildRestore(client, guild, config, currentVanity, onlySubs = null) {
+  const { edit, changes } = buildGuildRestore(guild, config, onlySubs);
   const applied = [];
   if (Object.keys(edit).length) {
     markBotAction(guild.id, 'guild-update');
@@ -790,7 +1034,7 @@ async function applyGuildRestore(client, guild, config, currentVanity) {
     }
   }
   let vanityChanged = false;
-  if (currentVanity !== undefined && currentVanity !== config.vanity_code) {
+  if ((!onlySubs || onlySubs.has('vanity')) && currentVanity !== undefined && currentVanity !== config.vanity_code) {
     if (!client.rest?.patch) throw new Error('Vanity restore is unavailable in this runtime.');
     markBotAction(guild.id, 'guild-update');
     await client.rest.patch(`/guilds/${guild.id}/vanity-url`, {
@@ -807,22 +1051,25 @@ export async function handleGuildUpdate(client, oldGuild, newGuild) {
   const eventTime = Date.now();
   const config = getGuardConfig(newGuild.id);
   if (!config?.enabled) return;
-  if (!isGuardModuleEnabled(newGuild.id, 'guild')) {
-    // Module off: no revert, no DM/log; accept into baseline silently.
+  const watched = Object.keys(GUILD_FIELD_SUBS);
+  const changedSubs = new Set(watched
+    .filter((f) => oldGuild[f] !== newGuild[f])
+    .map((f) => GUILD_FIELD_SUBS[f]));
+  if (!changedSubs.size) return;
+  const guardedSubs = new Set([...changedSubs]
+    .filter((sub) => isGuardSubEnabled(newGuild.id, 'guild', sub)));
+  if (!guardedSubs.size) {
+    // Unguarded fields only: accept into baseline, no revert, no DM.
     upsertGuardConfig(newGuild.id, {
       server_name: newGuild.name,
       vanity_code: await vanityCode(newGuild),
       snapshot: config.snapshot
         ? { ...config.snapshot, guild: serializeGuild(newGuild) } : config.snapshot,
     });
+    logUnguarded(client, newGuild, 'A server settings change',
+      isGuardModuleEnabled(newGuild.id, 'guild') ? `guild ${[...changedSubs].join('/')} off` : 'guild module off');
     return;
   }
-  const watched = ['name', 'icon', 'description', 'banner', 'splash', 'afkChannelId', 'afkTimeout',
-    'systemChannelId', 'rulesChannelId', 'publicUpdatesChannelId', 'verificationLevel',
-    'explicitContentFilter', 'defaultMessageNotifications', 'preferredLocale'];
-  const changedVsOld = watched.some((f) => oldGuild[f] !== newGuild[f])
-    || oldGuild.vanityURLCode !== newGuild.vanityURLCode;
-  if (!changedVsOld) return;
   // Icon cycler / bot's own edit: accept and refresh baseline.
   if (isBotAction(newGuild.id, 'guild-update') || isBotAction(newGuild.id, 'guild-icon')) {
     upsertGuardConfig(newGuild.id, {
@@ -854,8 +1101,8 @@ export async function handleGuildUpdate(client, oldGuild, newGuild) {
       return;
     }
     if (!actorId && revertCooldown(newGuild.id, 'guild', newGuild.id)) return;
-    const { changes: pending } = buildGuildRestore(newGuild, latestConfig);
-    if (currentVanity !== latestConfig.vanity_code) pending.push('vanity URL');
+    const { changes: pending } = buildGuildRestore(newGuild, latestConfig, guardedSubs);
+    if (guardedSubs.has('vanity') && currentVanity !== latestConfig.vanity_code) pending.push('vanity URL');
     if (!pending.length) return; // already matches the baseline
     if (isGuardDryRun(newGuild.id)) {
       await notifyOwner(client, newGuild, null, {
@@ -869,7 +1116,25 @@ export async function handleGuildUpdate(client, oldGuild, newGuild) {
     if (!newGuild.members.me?.permissions.has(PermissionFlagsBits.ManageGuild)) {
       throw new Error('Missing permission: Manage Server.');
     }
-    const { changes } = await applyGuildRestore(client, newGuild, latestConfig, currentVanity);
+    const captured = serializeGuild(newGuild);
+    const { changes } = await applyGuildRestore(client, newGuild, latestConfig, currentVanity, guardedSubs);
+    // Unguarded fields that changed in the same edit join the baseline.
+    if (guardedSubs.size < changedSubs.size && latestConfig.snapshot?.guild) {
+      const baselineGuild = { ...latestConfig.snapshot.guild };
+      for (const field of watched) {
+        if (field !== 'vanityURLCode' && !guardedSubs.has(GUILD_FIELD_SUBS[field])) {
+          baselineGuild[field] = captured[field];
+          if (field === 'icon') baselineGuild.iconUrl = captured.iconUrl;
+          if (field === 'banner') baselineGuild.bannerUrl = captured.bannerUrl;
+          if (field === 'splash') baselineGuild.splashUrl = captured.splashUrl;
+        }
+      }
+      upsertGuardConfig(newGuild.id, {
+        ...(guardedSubs.has('name') ? {} : { server_name: newGuild.name }),
+        ...(guardedSubs.has('vanity') ? {} : { vanity_code: currentVanity }),
+        snapshot: { ...latestConfig.snapshot, guild: baselineGuild },
+      });
+    }
     if (changes.length) {
       await notifyOwner(client, newGuild, null, {
         title: 'Server Antinuke', actorId,
@@ -972,10 +1237,12 @@ export async function panicLockdown(client, guild, { minutes = 60, actorId = nul
   else try {
     const latest = getGuardConfig(guild.id);
     const currentVanity = await vanityCode(guild);
-    const { changes } = buildGuildRestore(guild, latest);
-    if (!changes.length && currentVanity === latest.vanity_code) skipped += 1;
+    const guardedGuildSubs = new Set(GUARD_SUBTOGGLES.guild.map((x) => x.value)
+      .filter((sub) => isGuardSubEnabled(guild.id, 'guild', sub)));
+    const { changes } = buildGuildRestore(guild, latest, guardedGuildSubs);
+    if (!changes.length && (!guardedGuildSubs.has('vanity') || currentVanity === latest.vanity_code)) skipped += 1;
     else {
-      await applyGuildRestore(client, guild, latest, currentVanity);
+      await applyGuildRestore(client, guild, latest, currentVanity, guardedGuildSubs);
       restored += 1;
     }
   } catch (error) { noteFailure('server settings', error); }
@@ -985,7 +1252,13 @@ export async function panicLockdown(client, guild, { minutes = 60, actorId = nul
     ? [...(getGuardConfig(guild.id)?.channel_snapshot?.channels ?? [])]
       .sort((a, b) => (a.type === 4 ? 0 : 1) - (b.type === 4 ? 0 : 1) || a.position - b.position)
     : [];
+  const panicSettings = guardSettings(guild.id);
   for (const saved of savedChannels) {
+    if (panicSettings.ignoredChannels.includes(saved.id)
+      || panicSettings.ignoredCategories.includes(saved.id)
+      || (saved.parentId && panicSettings.ignoredCategories.includes(saved.parentId))) {
+      skipped += 1; continue;
+    }
     try {
       const latest = getGuardConfig(guild.id);
       const snapshot = latest.channel_snapshot ?? { channels: [], categoryMap: {}, channelMap: {} };
@@ -993,9 +1266,11 @@ export async function panicLockdown(client, guild, { minutes = 60, actorId = nul
       const channel = guild.channels.cache.get(currentId)
         ?? await guild.channels.fetch(currentId).catch(() => null);
       if (!channel) {
+        if (!isGuardSubEnabled(guild.id, 'channels', 'delete')) { skipped += 1; continue; }
         await restoreChannel(client, guild, latest, null, saved, { notify: false });
         restored += 1;
-      } else if (channelMatchesSaved(serializeChannel(channel), saved, snapshot)) {
+      } else if (channelMatchesSaved(serializeChannel(channel), saved, snapshot)
+        || !isGuardSubEnabled(guild.id, 'channels', 'update')) {
         skipped += 1;
       } else {
         await restoreChannel(client, guild, latest, channel, saved, { notify: false });
@@ -1018,13 +1293,15 @@ export async function panicLockdown(client, guild, { minutes = 60, actorId = nul
     ? [...(getGuardConfig(guild.id)?.snapshot?.roles ?? [])] : [];
   for (const saved of savedRoles) {
     try {
-      if (saved.managed || saved.id === guild.id || isBotManagedRole(guild, saved.id)) {
+      if (saved.managed || saved.id === guild.id || isBotManagedRole(guild, saved.id)
+        || panicSettings.ignoredRoles.includes(saved.id)) {
         skipped += 1;
         continue;
       }
       const role = guild.roles.cache.get(saved.id)
         ?? await guild.roles.fetch(saved.id).catch(() => null);
       if (!role) {
+        if (!isGuardSubEnabled(guild.id, 'roles', 'delete')) { skipped += 1; continue; }
         markBotAction(guild.id, 'role-create');
         const created = await guild.roles.create({
           name: saved.name, color: saved.color, hoist: saved.hoist,
@@ -1056,6 +1333,10 @@ export async function panicLockdown(client, guild, { minutes = 60, actorId = nul
         && role.mentionable === saved.mentionable
         && role.permissions.bitfield.toString() === String(saved.permissions)
       ) {
+        skipped += 1;
+      } else if (!isGuardSubEnabled(guild.id, 'roles', 'update')
+        && !(panicSettings.modules.dangerousRoles && panicSettings.sub.roles.dangerousGrants
+          && permissionEscalation(saved, role))) {
         skipped += 1;
       } else {
         markBotAction(guild.id, 'role', role.id);
@@ -1223,9 +1504,12 @@ async function guardEntity(client, guild, kind, action, entity, auditActions, ha
   GUARD_LOCKS.add(lockKey);
   let actorId = null;
   try {
+    const settings = guardSettings(guild.id);
+    const dangerousOn = settings.modules.dangerousRoles
+      && settings.sub.roles.dangerousGrants !== false;
     if (kind === 'role' && isBotManagedRole(guild, entity.id)) {
       // Personal/rep roles are governed by the dangerousRoles module.
-      if (!isGuardModuleEnabled(guild.id, 'dangerousRoles')) {
+      if (!dangerousOn || settings.ignoredRoles.includes(entity.id)) {
         if (action !== 'delete') {
           const snap = getGuardConfig(guild.id)?.snapshot;
           if (snap) {
@@ -1253,8 +1537,8 @@ async function guardEntity(client, guild, kind, action, entity, auditActions, ha
         if (isGuardDryRun(guild.id)) {
           await notifyOwner(client, guild, null, {
             title, actorId, target, dryRun: true,
-            what: 'Dry run — would have reverted a personal role edit',
-            actionTaken: `Dry run — would have reverted this: the bot would have restored personal role **${entity.name}** to its saved settings. Nothing was changed and the baseline was not updated. Turn it off with \`/guard dry-run state:off\` to enforce.`,
+            what: 'Dry run — would have reverted an FG role edit',
+            actionTaken: `Dry run — would have reverted this: the bot would have restored FG role **${entity.name}** to its saved settings. Nothing was changed and the baseline was not updated. Turn it off with \`/guard dry-run state:off\` to enforce.`,
           });
           return;
         }
@@ -1264,22 +1548,27 @@ async function guardEntity(client, guild, kind, action, entity, auditActions, ha
           color: personal.color ?? '#5865F2',
           hoist: Boolean(personal.hoist), mentionable: Boolean(personal.mentionable),
           permissions: [],
-          reason: 'Guard restoring personal rep role settings',
+          reason: 'Guard restoring FG role settings',
         }).catch(() => {});
         await notifyOwner(client, guild, null, {
           title, actorId, target,
-          what: 'A personal role was edited',
-          actionTaken: `Restored personal role **${entity.name}** to its saved settings and cleared its permissions.`,
+          what: 'An FG role was edited',
+          actionTaken: `Restored FG role **${entity.name}** to its saved settings and cleared its permissions.`,
         });
       }
       return;
     }
 
-    const moduleEnabled = isGuardModuleEnabled(guild.id, ENTITY_MODULES[kind]);
-    if (!moduleEnabled && !(kind === 'role' && action === 'update'
-      && isGuardModuleEnabled(guild.id, 'dangerousRoles'))) {
-      // Module off: no revert, no DM/log; accept into baseline silently.
+    const scope = guardScope({
+      settings, module: ENTITY_MODULES[kind], sub: action,
+      roleId: kind === 'role' ? entity.id : null,
+    });
+    const escalationPath = kind === 'role' && ['create', 'update'].includes(action)
+      && dangerousOn && scope.reason !== 'ignored role';
+    if (!scope.guarded && !escalationPath) {
+      // Unguarded: no revert, no DM; accept into baseline silently.
       await handlers.accept(config.snapshot);
+      logUnguarded(client, guild, `A ${kind} ${action} (**${entity.name ?? kind}**)`, scope.reason);
       return;
     }
 
@@ -1291,12 +1580,13 @@ async function guardEntity(client, guild, kind, action, entity, auditActions, ha
       await handlers.accept(latest.snapshot);
       return;
     }
-    if (!moduleEnabled) {
-      // Roles module off, dangerousRoles on: only permission escalation on
-      // a general role is reverted; other role edits are accepted silently.
+    if (!scope.guarded) {
+      // Role create/edit unguarded, dangerous grants guarded: only a
+      // dangerous-permission escalation is reverted; the rest is accepted.
       const savedRole = latest.snapshot.roles.find((r) => r.id === entity.id);
-      if (!savedRole || !permissionEscalation(savedRole, entity)) {
+      if (!permissionEscalation(savedRole, entity)) {
         await handlers.accept(latest.snapshot);
+        logUnguarded(client, guild, `A role ${action} (**${entity.name}**)`, scope.reason);
         return;
       }
     }
@@ -1569,15 +1859,29 @@ export async function handleWebhookUpdate(client, channel) {
   };
   try {
     const current = await guild.fetchWebhooks();
+    const wSettings = guardSettings(guild.id);
+    const webhookGuarded = (action, channelId) => guardScope({
+      settings: wSettings, module: 'webhooks', sub: action,
+      channelId, parentId: channel.parentId ?? null,
+    }).guarded;
+    const syncAllWebhooks = () => syncBaseline(() => [...current.values()].map((w) => ({
+      id: w.id, name: w.name, channelId: w.channelId, avatar: w.avatar ?? null,
+    })));
     if (!isGuardModuleEnabled(guild.id, 'webhooks')) {
-      syncBaseline(() => [...current.values()].map((w) => ({
-        id: w.id, name: w.name, channelId: w.channelId, avatar: w.avatar ?? null,
-      })));
+      syncAllWebhooks();
+      logUnguarded(client, guild, 'A webhook change', 'webhooks module off');
       return;
     }
     const savedIds = new Set((config.snapshot.webhooks ?? []).map((w) => w.id));
     for (const webhook of current.values()) {
       if (savedIds.has(webhook.id) || webhook.owner?.id === client.user.id) continue;
+      if (!webhookGuarded('create', webhook.channelId)) {
+        syncBaseline((list) => [...list.filter((w) => w.id !== webhook.id), {
+          id: webhook.id, name: webhook.name, channelId: webhook.channelId, avatar: webhook.avatar ?? null,
+        }]);
+        logUnguarded(client, guild, `A webhook create (**${webhook.name}**)`, 'webhooks.create off or ignored channel');
+        continue;
+      }
       const actorId = await auditActor(guild,
         [AuditLogEvent.WebhookCreate, AuditLogEvent.WebhookUpdate], webhook.id, { eventTime }).catch(() => null);
       const decision = decide(guild, getGuardConfig(guild.id) ?? config, actorId, 'webhook', webhook.id);
@@ -1605,7 +1909,10 @@ export async function handleWebhookUpdate(client, channel) {
     }
     for (const saved of config.snapshot.webhooks ?? []) {
       const webhook = current.get(saved.id);
-      if (webhook && webhook.name !== saved.name) {
+      if (webhook && webhook.name !== saved.name && !webhookGuarded('update', webhook.channelId)) {
+        syncBaseline((list) => list.map((w) => (w.id === saved.id ? { ...w, name: webhook.name } : w)));
+        logUnguarded(client, guild, `A webhook edit (**${webhook.name}**)`, 'webhooks.update off or ignored channel');
+      } else if (webhook && webhook.name !== saved.name) {
         const actorId = await auditActor(guild, AuditLogEvent.WebhookUpdate, webhook.id, { eventTime }).catch(() => null);
         const decision = decide(guild, getGuardConfig(guild.id) ?? config, actorId, 'webhook', webhook.id);
         if (decision === 'bot' || decision === 'allow') {
@@ -1632,6 +1939,11 @@ export async function handleWebhookUpdate(client, channel) {
     const currentIds = new Set(current.keys());
     for (const saved of config.snapshot.webhooks ?? []) {
       if (currentIds.has(saved.id)) continue;
+      if (!webhookGuarded('delete', saved.channelId)) {
+        syncBaseline((list) => list.filter((w) => w.id !== saved.id));
+        logUnguarded(client, guild, `A webhook delete (**${saved.name}**)`, 'webhooks.delete off or ignored channel');
+        continue;
+      }
       const actorId = await auditActor(guild, AuditLogEvent.WebhookDelete, saved.id, { eventTime }).catch(() => null);
       const decision = decide(guild, getGuardConfig(guild.id) ?? config, actorId, 'webhook', saved.id);
       if (decision === 'bot' || decision === 'allow') {

@@ -1,18 +1,27 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits } from 'discord.js';
-import { getPersonalRole, listPersonalShares } from './database.js';
+import { PermissionFlagsBits } from 'discord.js';
+import { getPersonalRole } from './database.js';
 import { BotError } from './errors.js';
 import {
-  assertEligible, closeShare, deleteOwnPersonalRole, editPersonalRole,
-  ensurePersonalRole, openShare, parseOnOff, resetPersonalRole, shareWithMember,
+  addExistingFgRole, applyFgColor, authList, cleanupFgRoles, createFgRoleFor,
+  dropFgRole, editPersonalRole, fgMembersList, fgRoleList, isFgAdmin,
+  kickFromFgRole, parseOnOff, prepareShareOffer, removeAuthSharer,
+  resetPersonalRole, setFgBaseRole, shareableOwnerFor,
 } from './personalRoles.js';
-import { bleedEmbed, labelForId, personLabel, resolveMember } from './bleed.js';
-import { tierForMember } from './streaks.js';
-import { colors } from './ui.js';
+import { bleedEmbed, bleedPayload, personLabel, resolveMember } from './bleed.js';
+import { messageEmbed } from './ui.js';
+import {
+  creditOwnerFor, fgSettings, leaderboardEmbed, pageButtons, parsePageDays,
+  refreshFgBoard, rotateFgVoiceChannels, setFgSettings, setupFgVoiceChannels,
+} from './fgActivity.js';
+import {
+  authAddFlow, decisionButtons, fgViewOptions, iconPatch, mainFlow, meEmbed,
+  shareOfferPayload,
+} from './commands/fg.js';
 
 export const PREFIX = ',';
 
-// Pure parser: ",rr name Cool Role" -> { command:'rr', sub:'name', rest:'Cool Role', args:[...] }
-// ",help" / ",help rr" -> { command:'help', sub:'rr'|null, rest:'', args:[] }
+// Pure parser: ",fg color #fff #000" -> { command:'fg', sub:'color', rest }
+// ",main <name>" is the guard alias for ,fg main.
 export function parsePrefixCommand(content) {
   if (typeof content !== 'string' || !content.startsWith(PREFIX)) return null;
   const body = content.slice(PREFIX.length).trim();
@@ -24,245 +33,343 @@ export function parsePrefixCommand(content) {
     const category = (match[2] ?? '').toLowerCase() || null;
     return { command: 'help', sub: category, rest: (match[3] ?? '').trim(), args: category ? [category] : [] };
   }
-  if (!['rr', 'reprole'].includes(command)) return null;
+  if (command === 'main') {
+    const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
+    return { command: 'fg', sub: 'main', rest, args: rest ? rest.split(/\s+/) : [] };
+  }
+  if (command !== 'fg') return null;
   const sub = (match[2] ?? 'view').toLowerCase();
   const rest = (match[3] ?? '').trim();
-  return { command: 'rr', sub, rest, args: rest ? rest.split(/\s+/) : [] };
+  return { command: 'fg', sub, rest, args: rest ? rest.split(/\s+/) : [] };
 }
 
-function tierField(guild, userId) {
-  const tier = tierForMember(guild.id, userId);
-  return {
-    tier,
-    field: {
-      name: 'Rep tier',
-      value: `${tier.name}${tier.grandfathered ? ' (grandfathered)' : ''} · ${tier.days}d streak · ${tier.totalDays}d total`,
-      inline: true,
-    },
-  };
-}
-
-export function shareEmbed(client, guild, owner, role, shares) {
-  const { tier, field } = tierField(guild, owner.id);
-  return {
-    embeds: [bleedEmbed(client, {
-      title: 'Shared rep role',
-      summary: `${personLabel(owner)} is sharing their personal rep role <@&${role.id}> in **${guild.name}**. Claim it below — it goes away if they stop repping the tag or unshare it.`,
-      accent: role.color || colors.info,
-      fields: [
-        { name: 'Owner', value: personLabel(owner), inline: true },
-        { name: 'Role', value: role.name, inline: true },
-        { name: 'Shared with', value: `${shares.length}/${tier.perks.shareSlots}`, inline: true },
-        field,
-      ],
-      footer: `${guild.name} | Rep role share`,
-    })],
-    components: [new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(`rr:${guild.id}:${owner.id}:claim`).setLabel('Claim role').setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId(`rr:${guild.id}:${owner.id}:remove`).setLabel('Remove role').setStyle(ButtonStyle.Secondary),
-    )],
-  };
-}
-
-export function personalEmbed(client, guild, member, settings, role) {
-  const shares = settings ? listPersonalShares(guild.id, member.id) : [];
-  const { tier, field } = tierField(guild, member.id);
-  return bleedEmbed(client, {
-    title: 'Your personal rep role',
-    summary: settings
-      ? `${personLabel(member)}'s personal rep role in **${guild.name}**. Customize it any time. It is removed (after a 3-hour grace) if you drop the server tag, and restored if you re-adopt it.`
-      : `${personLabel(member)} does not have a personal rep role in **${guild.name}** yet. Wear the server tag, then run ,rr create.`,
-    accent: role?.color || colors.info,
-    fields: settings ? [
-      { name: 'Owner', value: personLabel(member), inline: true },
-      field,
-      { name: 'Role', value: role ? `<@&${role.id}>` : 'Saved (not assigned)', inline: true },
-      { name: 'Name', value: settings.name ?? 'Not set', inline: true },
-      { name: 'Color', value: settings.color ?? 'Default', inline: true },
-      { name: 'Hoist', value: settings.hoist ? 'On' : 'Off', inline: true },
-      { name: 'Mentionable', value: settings.mentionable ? 'On' : 'Off', inline: true },
-      { name: 'Icon', value: settings.unicode_emoji ?? (settings.icon_url ? 'Custom image' : 'None'), inline: true },
-      { name: 'Sharing', value: settings.share_open ? `Open (${shares.length}/${tier.perks.shareSlots} holders)` : 'Off', inline: true },
-      { name: 'Commands', value: ',rr name <name> · ,rr color #RRGGBB · ,rr hoist on/off · ,rr mentionable on/off · ,rr icon <emoji|url|clear> · ,rr share [name] · ,rr unshare [name] · ,rr reset · ,rr delete', inline: false },
-    ] : [
-      field,
-      { name: 'Commands', value: ',rr create [name]', inline: false },
-    ],
-    footer: `${guild.name} | Rep role`,
-  });
-}
-
-const HELP = [
-  ',rr — view your role', ',rr create [name]', ',rr name <name>', ',rr color #RRGGBB',
-  ',rr hoist on|off', ',rr mentionable on|off', ',rr icon <emoji|image url|clear> (or attach an image)',
-  ',rr share [name] — post a claim button, or share directly with someone',
-  ',rr unshare [name]', ',rr shares',
-  ',rr reset', ',rr delete', 'Slash versions: /rr ...', ',help [category] — all commands',
-].join('\n');
-
-// Help view is built in parallel: code against
-// helpView(category, { client, guild, userId, isAdmin })
-//   -> { embeds, components } or Components V2 { components, flags }
-// (src/commands/help.js, data in src/helpData.js) and fall back to a simple
-// embed if neither is present yet.
 export async function helpPayload(client, guild, member, category = null) {
-  const aliases = { rr: 'rep-roles', reprole: 'rep-roles', rep: 'rep-roles', roles: 'rep-roles' };
+  const aliases = { fg: 'fg', rep: 'fg', roles: 'fg' };
   const wanted = category ? (aliases[category] ?? category) : null;
-  for (const path of ['./commands/help.js', './helpData.js']) {
-    try {
-      const mod = await import(path);
-      if (typeof mod.helpView === 'function') {
-        const view = await mod.helpView(wanted, {
-          client,
-          guild,
-          userId: member.id,
-          isAdmin: member.id === guild.ownerId
-            || Boolean(member.permissions?.has?.(PermissionFlagsBits.ManageGuild)),
-        });
-        if (view?.embeds?.length || view?.components?.length) return view;
-      }
-    } catch { /* not present yet: try the next location, then the fallback */ }
+  const mod = await import('./commands/help.js').catch(() => null);
+  if (mod?.helpView) {
+    const view = await mod.helpView(wanted, {
+      client, guild, userId: member.id,
+      isAdmin: member.id === guild.ownerId
+        || Boolean(member.permissions?.has?.(PermissionFlagsBits.ManageGuild)),
+    });
+    if (view?.embeds?.length || view?.components?.length) return view;
   }
   return {
     embeds: [bleedEmbed(client, {
-      title: 'Rep role commands',
-      summary: `Commands for ${personLabel(member)} in **${guild.name}**:`,
-      fields: [{ name: 'Commands', value: HELP, inline: false }],
-      footer: guild.name,
+      title: 'FG commands',
+      summary: ',fg create [name] · ,fg color <hex> [hex] · ,fg share <name> · ,fg top · ,fg me · ,help',
     })],
   };
+}
+
+function resolveRoleArg(guild, text) {
+  const raw = String(text ?? '').trim();
+  const mention = /^<@&(\d{17,20})>$/.exec(raw);
+  const id = mention?.[1] ?? (/^\d{17,20}$/.test(raw) ? raw : null);
+  if (id) return guild.roles.cache.get(id) ?? null;
+  const needle = raw.toLowerCase();
+  const matches = [...guild.roles.cache.values()]
+    .filter((role) => role.name.toLowerCase() === needle);
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    throw new BotError('AMBIGUOUS', `More than one role is named "${raw}". Use the @role mention or ID.`);
+  }
+  return null;
 }
 
 export async function handlePrefixMessage(message, client) {
-  if (!message.guild || message.author.bot) return false;
+  if (!message.guild || message.author?.bot) return false;
   const parsed = parsePrefixCommand(message.content);
   if (!parsed) return false;
-  const { sub, rest } = parsed;
   const guild = message.guild;
   const member = message.member;
-  const reply = (payload) => message.reply({ allowedMentions: { parse: [] }, ...payload });
+  if (!member) return false;
+  const send = (payload) => message.channel.send({
+    allowedMentions: { parse: [] }, ...payload,
+  });
+  const sendText = (summary, title = null) => send({
+    embeds: [title ? bleedEmbed(client, { title, summary }) : messageEmbed(summary)],
+  });
   try {
-    if (parsed.command === 'help' || sub === 'help') {
-      const category = parsed.command === 'help' ? parsed.sub : (rest.split(/\s+/)[0]?.toLowerCase() || null);
-      await reply(await helpPayload(client, guild, member, category));
-    } else if (sub === 'view' || sub === 'info') {
-      const settings = getPersonalRole(guild.id, member.id);
-      const role = settings?.role_id ? await guild.roles.fetch(settings.role_id).catch(() => null) : null;
-      await reply({ embeds: [personalEmbed(client, guild, member, settings, role)] });
-    } else if (sub === 'create') {
-      const fresh = await assertEligible(guild, member);
-      const { role, settings } = await ensurePersonalRole(guild, fresh, rest ? { name: rest } : {});
-      if (rest && settings.name !== rest) await editPersonalRole(guild, fresh, { name: rest });
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'name') {
-      if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,rr name <name>');
-      const { role } = await editPersonalRole(guild, member, { name: rest });
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'color' || sub === 'colour') {
-      if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,rr color #RRGGBB (or ,rr color clear)');
-      const { role } = await editPersonalRole(guild, member, { color: rest.toLowerCase() === 'clear' ? null : rest });
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'hoist' || sub === 'mentionable') {
-      const value = parseOnOff(rest);
-      if (value === null) throw new BotError('BAD_INPUT', `Usage: ,rr ${sub} on|off`);
-      const { role } = await editPersonalRole(guild, member, { [sub]: value ? 1 : 0 });
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'icon') {
-      const attachment = message.attachments?.first();
-      let patch;
-      if (attachment) patch = { icon_url: attachment.url, unicode_emoji: null };
-      else if (!rest || rest.toLowerCase() === 'clear') patch = { icon_url: null, unicode_emoji: null };
-      else if (/^https:\/\//i.test(rest)) patch = { icon_url: rest, unicode_emoji: null };
-      else patch = { unicode_emoji: rest, icon_url: null };
-      const { role } = await editPersonalRole(guild, member, patch);
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'share') {
-      if (rest) {
-        // ,rr share [name...] — username / display name / @mention / ID,
-        // spaces included; adds that holder directly.
-        const target = await resolveMember(guild, rest, { allowBots: false });
-        const { role, shares, alreadyHolder } = await shareWithMember(guild, member, target);
-        const { tier } = tierField(guild, member.id);
-        await reply({
-          embeds: [bleedEmbed(client, {
-            title: alreadyHolder ? 'Already shared' : 'Role shared',
-            summary: alreadyHolder
-              ? `${personLabel(target)} already holds ${personLabel(member)}'s personal rep role <@&${role.id}> in **${guild.name}**.`
-              : `${personLabel(member)} shared their personal rep role <@&${role.id}> with ${personLabel(target)} in **${guild.name}**.`,
-            accent: role.color || colors.success,
-            fields: [
-              { name: 'Shared with', value: personLabel(target), inline: true },
-              { name: 'Holders', value: `${shares.length}/${tier.perks.shareSlots}`, inline: true },
-            ],
-            footer: guild.name,
-          })],
-        });
-      } else {
-        const { role, shares } = await openShare(guild, member);
-        await message.channel.send({ allowedMentions: { parse: [] }, ...shareEmbed(client, guild, member, role, shares) });
+    if (parsed.command === 'help') {
+      await send(await helpPayload(client, guild, member, parsed.sub));
+      return true;
+    }
+    const { sub, rest, args } = parsed;
+    switch (sub) {
+      case 'view':
+      case 'info': {
+        const settings = getPersonalRole(guild.id, member.id);
+        const role = settings?.role_id ? guild.roles.cache.get(settings.role_id) : null;
+        await send(bleedPayload(client, fgViewOptions(guild, member, settings, role)));
+        return true;
       }
-    } else if (sub === 'unshare') {
-      if (rest) {
-        const target = await resolveMember(guild, rest, { allowBots: false });
-        await closeShare(guild, member, target.id);
-        await reply({
-          embeds: [bleedEmbed(client, {
-            title: 'Sharing updated',
-            summary: `${personLabel(member)} removed ${personLabel(target)} from their shared role in **${guild.name}**.`,
-            accent: colors.success, footer: guild.name,
-          })],
-        });
-      } else {
-        await closeShare(guild, member, null);
-        await reply({
-          embeds: [bleedEmbed(client, {
-            title: 'Sharing updated',
-            summary: `${personLabel(member)}'s role is no longer shared in **${guild.name}**; holders had it removed.`,
-            accent: colors.success, footer: guild.name,
-          })],
-        });
+      case 'create': {
+        let target = member;
+        let name = rest;
+        const first = args[0] ?? '';
+        if (/^<@!?\d+>$/.test(first) || /^\d{17,20}$/.test(first)) {
+          target = await resolveMember(guild, first, { allowBots: false });
+          name = args.slice(1).join(' ');
+        }
+        const { role, forSelf } = await createFgRoleFor(guild, member, target, name || null);
+        await sendText(forSelf
+          ? `<@&${role.id}> is your FG role now.`
+          : `Created FG role <@&${role.id}> for ${personLabel(target)}.`);
+        return true;
       }
-    } else if (sub === 'shares') {
-      const shares = listPersonalShares(guild.id, member.id);
-      const names = await Promise.all(shares.map((s) => labelForId(client, guild, s.user_id)));
-      await reply({
-        embeds: [bleedEmbed(client, {
-          title: 'Who has your shared role',
-          summary: shares.length
-            ? `${personLabel(member)}'s shared role in **${guild.name}** is held by:`
-            : `Nobody holds ${personLabel(member)}'s shared role in **${guild.name}** yet. Run ,rr share to post a claim button, or ,rr share <name> to add someone directly.`,
-          fields: shares.length
-            ? [{ name: 'Holders', value: names.map((name) => `• ${name}`).join('\n').slice(0, 1024), inline: false }]
-            : [],
-          footer: guild.name,
-        })],
-      });
-    } else if (sub === 'reset') {
-      const { role } = await resetPersonalRole(guild, member);
-      await reply({ embeds: [personalEmbed(client, guild, member, getPersonalRole(guild.id, member.id), role)] });
-    } else if (sub === 'delete') {
-      await deleteOwnPersonalRole(guild, member);
-      await reply({
-        embeds: [bleedEmbed(client, {
-          title: 'Personal role deleted',
-          summary: `${personLabel(member)}'s personal rep role and its shares were removed in **${guild.name}**.`,
-          accent: colors.warning, footer: guild.name,
-        })],
-      });
-    } else {
-      await reply(await helpPayload(client, guild, member, 'rr'));
+      case 'add': {
+        if (args.length < 2) throw new BotError('BAD_INPUT', 'Usage: ,fg add @role @member');
+        const role = resolveRoleArg(guild, args[0]);
+        if (!role) throw new BotError('NOT_FOUND', 'No role matches that. Use the @role mention or ID.');
+        const target = await resolveMember(guild, args.slice(1).join(' '), { allowBots: false });
+        const result = await addExistingFgRole(guild, member, role, target);
+        await sendText(`<@&${result.role.id}> is now ${personLabel(target)}'s FG role.`);
+        return true;
+      }
+      case 'base': {
+        const role = resolveRoleArg(guild, rest);
+        if (!role) throw new BotError('NOT_FOUND', 'Usage: ,fg base @role');
+        const { warning } = await setFgBaseRole(guild, member, role);
+        await sendText(`<@&${role.id}> is now the FG base role. FG roles sit just under it.${warning}`);
+        return true;
+      }
+      case 'color':
+      case 'colour': {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,fg color <hex> [second hex] | random | holographic | dominant');
+        const { choice, note, styleNote } = await applyFgColor(guild, member, rest);
+        const described = choice.kind === 'gradient'
+          ? `a gradient from ${choice.primary} to ${choice.secondary}`
+          : choice.kind === 'holographic' ? 'holographic' : choice.primary;
+        await sendText(`Your FG role is ${described}.${note ? ` ${note}` : ''}${styleNote ? ` ${styleNote}` : ''}`);
+        return true;
+      }
+      case 'rename':
+      case 'name': {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,fg rename <name>');
+        const { role } = await editPersonalRole(guild, member, { name: rest });
+        await sendText(`Your FG role is now called <@&${role.id}>.`);
+        return true;
+      }
+      case 'hoist':
+      case 'mentionable': {
+        const value = parseOnOff(rest);
+        if (value === null) throw new BotError('BAD_INPUT', `Usage: ,fg ${sub} on|off`);
+        await editPersonalRole(guild, member, { [sub]: value ? 1 : 0 });
+        await sendText(`Your FG role is ${value ? 'now' : 'no longer'} ${sub === 'hoist' ? 'shown separately' : 'mentionable'}.`);
+        return true;
+      }
+      case 'icon': {
+        const attachment = message.attachments?.first?.();
+        const input = attachment?.url ?? rest;
+        if (!input) throw new BotError('BAD_INPUT', 'Usage: ,fg icon <emoji|image url|clear> (or attach an image)');
+        const { role } = await editPersonalRole(guild, member, iconPatch(input));
+        const tierNote = (guild.premiumTier ?? 0) < 2
+          ? ' Note: role icons only show on Boost Level 2+ servers.' : '';
+        await sendText(`Your FG role <@&${role.id}> icon is set.${tierNote}`);
+        return true;
+      }
+      case 'remove':
+      case 'delete': {
+        const settings = getPersonalRole(guild.id, member.id);
+        if (!settings?.role_id) throw new BotError('NOT_FOUND', "You don't have an FG role to remove.");
+        await send({
+          embeds: [bleedEmbed(client, {
+            title: 'Remove FG role',
+            summary: `Delete <@&${settings.role_id}> for good? Tap Yes to delete it.`,
+          })],
+          components: [decisionButtons(`fg:remove:${member.id}:${Date.now()}`)],
+        });
+        return true;
+      }
+      case 'drop': {
+        const { role } = await dropFgRole(guild, member);
+        await sendText(`Dropped ${role ? `<@&${role.id}>` : 'your shared FG role'}.`);
+        return true;
+      }
+      case 'members':
+      case 'shares': {
+        const ownerId = shareableOwnerFor(guild, member);
+        const { role, lines, total } = fgMembersList(guild, ownerId);
+        const shown = lines.slice(0, 25);
+        await sendText(
+          shown.join('\n') + (total > shown.length ? `\n+${total - shown.length} more` : ''),
+          `Members of ${role?.name ?? 'FG role'}`);
+        return true;
+      }
+      case 'list': {
+        if (!isFgAdmin(guild, member)) {
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can list FG roles.');
+        }
+        const entries = fgRoleList(guild);
+        const lines = entries.slice(0, 25).map((e) => `${e.roleText} — Owner: ${e.ownerLabel}`);
+        await sendText(lines.length ? lines.join('\n') : 'No FG roles yet.', 'FG roles');
+        return true;
+      }
+      case 'cleanup': {
+        const result = await cleanupFgRoles(guild, member);
+        await sendText(`Cleaned up ${result.removed} owner-left FG roles, ${result.stale} stale entries, ${result.prunedAuth} stale authorisations.`);
+        return true;
+      }
+      case 'share': {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,fg share <@member|username>');
+        const target = await resolveMember(guild, rest, { allowBots: false });
+        const offer = prepareShareOffer(guild, member, target);
+        await message.channel.send(shareOfferPayload(client, guild, {
+          ...offer, recipient: target, sharer: member,
+        }));
+        return true;
+      }
+      case 'kick':
+      case 'unshare': {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,fg kick <@member|username>');
+        const target = await resolveMember(guild, rest, { allowBots: false });
+        const { role } = await kickFromFgRole(guild, member, target);
+        await target.send({
+          ...bleedPayload(client, {
+            summary: `${member.displayName} removed you from the FG role ${role.name}.`,
+          }),
+          allowedMentions: { parse: [] },
+        }).catch(() => {});
+        await sendText(`${personLabel(target)} no longer has <@&${role.id}>.`);
+        return true;
+      }
+      case 'auth': {
+        const action = (args[0] ?? 'list').toLowerCase();
+        const argText = args.slice(1).join(' ');
+        if (action === 'list') {
+          const role = argText ? resolveRoleArg(guild, argText) : null;
+          const { role: fgRole, lines } = authList(guild, member, role?.id ?? null);
+          await send({
+            embeds: [bleedEmbed(client, {
+              title: `Who can share ${fgRole?.name ?? 'FG role'}`,
+              fields: [{ name: 'Authorised sharers', value: lines.join('\n') }],
+            })],
+          });
+          return true;
+        }
+        if (!argText) throw new BotError('BAD_INPUT', `Usage: ,fg auth ${action} <@member|username>`);
+        const target = await resolveMember(guild, argText, { allowBots: false });
+        if (action === 'add') {
+          await authAddFlow({ guild }, client, member, target, async (summary, extra = {}) => {
+            if (extra.payload) return send(extra.payload);
+            return sendText(summary);
+          });
+          return true;
+        }
+        if (action === 'remove') {
+          removeAuthSharer(guild, member, target);
+          await sendText(`${personLabel(target)} can no longer share that FG role.`);
+          return true;
+        }
+        throw new BotError('BAD_INPUT', 'Usage: ,fg auth add|remove|list');
+      }
+      case 'top': {
+        const days = parsePageDays(rest || null, 7);
+        if (days === null) throw new BotError('BAD_INPUT', 'Usage: ,fg top [1d|7d|14d|30d]');
+        await send({
+          embeds: [leaderboardEmbed(client, guild, days)],
+          components: [pageButtons('fg:top', member.id, days)],
+        });
+        return true;
+      }
+      case 'me': {
+        const target = rest
+          ? await resolveMember(guild, rest, { allowBots: false }) : member;
+        if (!creditOwnerFor(guild, target)) {
+          throw new BotError('NOT_FOUND', `${personLabel(target)} doesn't hold an FG role.`);
+        }
+        await send({
+          embeds: [meEmbed(client, guild, target, 1)],
+          components: [pageButtons(`fg:me:${target.id}`, member.id, 1)],
+        });
+        return true;
+      }
+      case 'main': {
+        if (!rest) throw new BotError('BAD_INPUT', 'Usage: ,fg main <exact FG role name>');
+        await mainFlow({ guild }, client, member, rest, async (summary, extra = {}) => {
+          if (extra.payload) return send(extra.payload);
+          return sendText(summary);
+        });
+        return true;
+      }
+      case 'vc': {
+        if (!isFgAdmin(guild, member)) {
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can manage FG voice channels.');
+        }
+        const action = (args[0] ?? '').toLowerCase();
+        if (action === 'setup') {
+          const category = args[1]
+            ? guild.channels.cache.get(args[1].replace(/[<#>]/g, '')) : null;
+          const result = await setupFgVoiceChannels(client, guild, category, member);
+          await sendText(`Weekly FG voice channels are on. Top ${result.winners.length} crews have channels.`
+            + (result.deleted.length ? ` Deleted unmanaged channels: ${result.deleted.join(', ')}.` : ''));
+          return true;
+        }
+        if (action === 'rotate') {
+          const result = await rotateFgVoiceChannels(client, guild);
+          await sendText(`Rotated FG voice channels${result.changes.length ? `: ${result.changes.join(', ')}` : ' (no changes)'}.`);
+          return true;
+        }
+        if (action === 'off') {
+          setFgSettings(guild.id, { vc: { enabled: false } });
+          await sendText('FG voice channel rotation is off. Existing channels were left in place.');
+          return true;
+        }
+        throw new BotError('BAD_INPUT', 'Usage: ,fg vc setup [#category] | rotate | off');
+      }
+      case 'board': {
+        if (!isFgAdmin(guild, member)) {
+          throw new BotError('MISSING_PERMISSION', 'Only the server owner or an admin can manage the FG board.');
+        }
+        const action = (args[0] ?? '').toLowerCase();
+        if (action === 'emotes') {
+          await sendText('Use /fg board emotes — a prefix message cannot open the pop-up form.');
+          return true;
+        }
+        if (action === 'off') {
+          setFgSettings(guild.id, { board: { enabled: false } });
+          await sendText('Board auto-refresh is off. The posted message was left in place.');
+          return true;
+        }
+        if (action === 'setup') {
+          let channel = message.channel;
+          let days = fgSettings(guild.id).board.timeframe;
+          for (const arg of args.slice(1)) {
+            const channelMatch = /^<#(\d+)>$/.exec(arg);
+            if (channelMatch) channel = guild.channels.cache.get(channelMatch[1]) ?? channel;
+            else {
+              const parsedDays = parsePageDays(arg, null);
+              if (parsedDays) days = parsedDays;
+            }
+          }
+          setFgSettings(guild.id, {
+            board: {
+              enabled: true, channelId: channel.id, messageId: null,
+              timeframe: days, lastHash: null, failures: 0, backoffUntil: null,
+            },
+          });
+          await refreshFgBoard(client, guild, { force: true });
+          await sendText(`FG leaderboard board (${days}d) is live in <#${channel.id}>.`);
+          return true;
+        }
+        throw new BotError('BAD_INPUT', 'Usage: ,fg board setup [#channel] [1d|7d|14d|30d] | off | emotes');
+      }
+      case 'reset': {
+        const { role } = await resetPersonalRole(guild, member);
+        await sendText(`Your FG role <@&${role.id}> was reset to defaults.`);
+        return true;
+      }
+      default:
+        await send(await helpPayload(client, guild, member, 'fg'));
+        return true;
     }
   } catch (error) {
-    const known = error instanceof BotError;
-    if (!known) console.error('[prefix-rr]', { guildId: guild.id, userId: member.id, sub, error: error.message });
-    await reply({
-      embeds: [bleedEmbed(client, {
-        title: known ? 'Unable to complete' : 'Something went wrong',
-        alert: true,
-        summary: known ? error.message : 'An unexpected error occurred.',
-        accent: colors.warning, footer: guild.name,
-      })],
-    }).catch(() => {});
+    if (error instanceof BotError) {
+      await send({ embeds: [messageEmbed(error.message)] }).catch(() => {});
+      return true;
+    }
+    throw error;
   }
-  return true;
 }

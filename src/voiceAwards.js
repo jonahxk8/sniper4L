@@ -1,8 +1,9 @@
-import { getRepConfig, getVoiceAward, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, startVoiceSession, heartbeatVoiceSession, closeVoiceSession, updateVoiceAward, deleteRepRoleGrant } from './database.js';
+import { getRepConfig, getVoiceAward, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, startVoiceSession, heartbeatVoiceSession, closeVoiceSession, updateVoiceQualification, updateVoiceAward, deleteRepRoleGrant } from './database.js';
 import { grantTop10Role, revokeTop10Role, expireRepRoleGrants } from './repRewards.js';
 import { expirePersonalRoles } from './personalRoles.js';
-import { bleedEmbed, personLabel } from './bleed.js';
+import { bleedPayload, personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
+import { creditFgVoice } from './fgActivity.js';
 
 const PACIFIC = 'America/Los_Angeles';
 const WEEKDAY_NUMBER = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
@@ -93,8 +94,29 @@ export function scoreVoiceIntervals(intervals, start, end) {
     .slice(0, 10);
 }
 
+function closeAndCredit(guild, userId, endedAt) {
+  const session = closeVoiceSession(guild.id, userId, endedAt);
+  if (session && (session.fg_qualified_seconds > 0
+    || session.fg_stream_seconds > 0 || session.fg_video_seconds > 0)) {
+    creditFgVoice(guild, userId, session.fg_qualified_seconds ?? 0, endedAt, {
+      streamSeconds: session.fg_stream_seconds ?? 0,
+      videoSeconds: session.fg_video_seconds ?? 0,
+    });
+  }
+  return session;
+}
+
+// FG voice counts everything human (per Jiah): AFK channel, muted,
+// deafened, and solo time all count. Only bots are excluded.
+export function isFgQualifiedVoiceState(state, guild) {
+  if (!state.channelId) return false;
+  if (!state.member || state.member.user.bot) return false;
+  return true;
+}
+
 function isCountedVoiceState(state) {
-  return Boolean(state.channelId && state.channelId !== state.guild.afkChannelId && state.member && !state.member.user.bot);
+  // AFK channel time counts too (per Jiah) — Top 10 VC included.
+  return Boolean(state.channelId && state.member && !state.member.user.bot);
 }
 
 export async function syncVoiceSessions(guild, now = Date.now()) {
@@ -108,12 +130,15 @@ export async function syncVoiceSessions(guild, now = Date.now()) {
   const savedUsers = new Set(savedSessions.map((session) => session.user_id));
   for (const session of savedSessions) {
     if (!currentlyActive.has(session.user_id)) {
-      closeVoiceSession(guild.id, session.user_id, Math.max(session.started_at, session.last_seen_at));
+      closeAndCredit(guild, session.user_id, Math.max(session.started_at, session.last_seen_at));
     }
   }
   for (const [userId, state] of currentlyActive) {
     if (!savedUsers.has(userId)) startVoiceSession(guild.id, userId, state.channelId, now);
     heartbeatVoiceSession(guild.id, userId, now);
+    updateVoiceQualification(guild.id, userId, isFgQualifiedVoiceState(state, guild), now, {
+      streaming: Boolean(state.streaming), video: Boolean(state.selfVideo),
+    });
   }
 }
 
@@ -124,8 +149,11 @@ export function handleVoiceStateUpdate(oldState, newState) {
   const oldActive = isCountedVoiceState(oldState);
   const newActive = isCountedVoiceState(newState);
   const moved = oldState.channelId !== newState.channelId;
-  if (oldActive && (!newActive || moved)) closeVoiceSession(guild.id, member.id, Date.now());
+  if (oldActive && (!newActive || moved)) closeAndCredit(guild, member.id, Date.now());
   if (newActive && (!oldActive || moved)) startVoiceSession(guild.id, member.id, newState.channelId, Date.now());
+  // Mute/deafen/join/leave changes qualification for everyone in the
+  // affected channels — resync now instead of waiting for the heartbeat.
+  syncVoiceSessions(guild).catch(() => {});
 }
 
 async function syncTop10Role(guild) {
@@ -168,11 +196,11 @@ async function syncTop10Role(guild) {
         title: 'Top 10 VC granted', action: 'top10-grant', target: member,
         summary: `${personLabel(member)} earned **${result.role.name}** in **${guild.name}**.`,
       });
-      await member.send({ embeds: [bleedEmbed(guild.client, {
+      await member.send({ ...bleedPayload(guild.client, {
         title: 'Top 10 VC',
         summary: `${personLabel(member)} earned the **${result.role.name}** voice activity role in **${guild.name}**.`,
         footer: guild.name,
-      })], allowedMentions: { parse: [] } }).catch(() => {});
+      }), allowedMentions: { parse: [] } }).catch(() => {});
     }
   }
 }

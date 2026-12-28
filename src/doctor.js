@@ -8,7 +8,9 @@ import {
 } from './database.js';
 import { logEvent, logSettings } from './logs.js';
 import { dataDirPath, storageReport } from './store.js';
-import { colors } from './ui.js';
+import { guardSettings } from './vanityGuard.js';
+import { trackingHealth } from './fgActivity.js';
+import { tagTrackingHealth } from './streaks.js';
 
 // /doctor health checks. evaluateDoctorChecks is pure: runDoctor gathers
 // the facts from Discord/disk/DB, the evaluator turns them into checks.
@@ -139,7 +141,7 @@ function storageCheck(input) {
 }
 
 const CATEGORY_LABELS = {
-  tag: 'Server Tag', rep: 'Rep / Personal Roles', voice: 'Voice Rewards',
+  tag: 'Server Tag', rep: 'FG Roles', voice: 'Voice Rewards',
   guard: 'Guard', icon: 'Icon Cycler', logs: 'Logs',
 };
 
@@ -210,12 +212,42 @@ function guardBaselineCheck(input) {
     'Owner: run /setup (guard step) or /guard setup to save a baseline.');
 }
 
+function trackingCheck(input) {
+  const tracking = input.tracking;
+  if (!tracking) return check('Tracking', 'warn', 'Tracking health was not checked.', 'Run /doctor again; if it persists, run /fg repair confirm:true.');
+  const problems = [];
+  if (tracking.staleSessions) problems.push(`${tracking.staleSessions} stale open voice session(s)`);
+  if (tracking.drift?.length) problems.push(`aggregate drift in ${tracking.drift.map((d) => d.kind).join(', ')}`);
+  if (tracking.tagDrift?.length) problems.push(`${tracking.tagDrift.length} tag streak mismatch(es) vs event log`);
+  if (problems.length) {
+    return check('Tracking', 'warn', `Tracking issues: ${problems.join('; ')}.`,
+      'Admin: run /fg repair confirm:true to rebuild aggregates from the event log.');
+  }
+  return check('Tracking', 'pass',
+    'Text/voice/tag tracking is consistent (event log matches daily aggregates).');
+}
+
+function guardScopeCheck(input) {
+  const scope = input.guardScope;
+  if (!scope) return check('Guard scope', 'warn', 'Guard preset/exemptions were not checked.', 'Open /config > Guard to review preset and exemptions.');
+  const stale = scope.staleIds ?? 0;
+  const detail = `Preset: ${scope.preset}. Ignored: ${scope.ignoredChannels} channels, `
+    + `${scope.ignoredCategories} categories, ${scope.ignoredRoles} roles. `
+    + `Trusted roles: ${scope.trustedRoles}. Log unguarded: ${scope.logUnguarded ? 'on' : 'off'}.`
+    + (scope.trustedRoles ? ' Anyone with a trusted role counts as allowlisted.' : '');
+  if (stale) {
+    return check('Guard scope', 'warn', `${detail} ${stale} exemption/trusted ID(s) no longer exist.`,
+      'Clean them up in /config > Guard > Exemptions.');
+  }
+  return check('Guard scope', 'pass', detail);
+}
+
 function messageContentCheck() {
   // Honest limit: a bot cannot read its own privileged-intent approval
   // state from inside Discord. Prefix commands receiving message text is
   // the practical signal.
   return check('Message Content intent', 'warn',
-    'Cannot be detected directly from inside the bot. If prefix commands like ,rr respond, the intent is working; if they silently do nothing, it is off.',
+    'Cannot be detected directly from inside the bot. If prefix commands like ,fg respond, the intent is working; if they silently do nothing, it is off.',
     'In the Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent.');
 }
 
@@ -230,6 +262,8 @@ export function evaluateDoctorChecks(input = {}) {
     ...categoryChecks(safe),
     iconFilesCheck(safe),
     guardBaselineCheck(safe),
+    guardScopeCheck(safe),
+    trackingCheck(safe),
     messageContentCheck(),
   ];
 }
@@ -252,9 +286,7 @@ export function doctorEmbed(client, guild, checks) {
   return bleedEmbed(client, {
     title: counts.fail ? 'Doctor: problems found' : 'Doctor: server health',
     summary,
-    alert: counts.fail > 0,
-    accent: counts.fail ? colors.error : counts.warn ? colors.warning : colors.success,
-    footer: guild.name,
+
     fields: checks.map((entry) => ({
       name: `${STATUS_LABEL[entry.status] ?? entry.status} — ${entry.name}`,
       value: entry.fix && entry.status !== 'pass'
@@ -297,7 +329,7 @@ export async function runDoctor(client, guild) {
     roleFact(guild, 'Rep role', rep?.rep_role_id),
     roleFact(guild, 'Vanity VC role', rep?.vanity_vc_role_id),
     roleFact(guild, 'Top 10 VC role', rep?.top10_role_id),
-    roleFact(guild, 'Personal-role anchor', personal?.anchor_role_id),
+    roleFact(guild, 'FG base role', personal?.anchor_role_id),
     roleFact(guild, 'Tag reward role', tag?.reward_role_id),
   ];
 
@@ -343,16 +375,16 @@ export async function runDoctor(client, guild) {
       fix: 'Open /config > Server Tag, or run /setup.',
     },
     {
-      label: 'Rep / Personal Roles',
+      label: 'FG Roles',
       configured: Boolean(personal || rep),
       enabled: Boolean(personal?.enabled),
       missing: [
         ...(rep?.rep_role_enabled && !rep.rep_role_id ? ['Rep role not created'] : []),
         ...(personal?.anchor_role_id && !guild.roles.cache.has(personal.anchor_role_id)
-          ? ['anchor role no longer exists'] : []),
+          ? ['FG base role no longer exists'] : []),
       ],
-      detail: 'Personal rep roles are on for tag wearers.',
-      fix: 'Open /config > Rep / Personal Roles, or run /setup.',
+      detail: 'FG roles are on for tag wearers (,fg create).',
+      fix: 'Open /config > FG Roles, or run /setup.',
     },
     {
       label: 'Voice Rewards',
@@ -412,6 +444,31 @@ export async function runDoctor(client, guild) {
     icons: { total: iconImages.length, missingNames: missingIconNames },
     guardEnabled: Boolean(guard?.enabled),
     guardBaseline: Boolean(guard?.snapshot || guard?.channel_snapshot?.channels?.length),
+    guardScope: (() => {
+      const scope = guardSettings(guild.id);
+      const staleIds = [
+        ...scope.ignoredChannels.filter((id) => !guild.channels.cache.has(id)),
+        ...scope.ignoredCategories.filter((id) => !guild.channels.cache.has(id)),
+        ...scope.ignoredRoles.filter((id) => !guild.roles.cache.has(id)),
+        ...scope.trustedRoles.filter((id) => !guild.roles.cache.has(id)),
+      ].length;
+      return {
+        preset: scope.preset,
+        ignoredChannels: scope.ignoredChannels.length,
+        ignoredCategories: scope.ignoredCategories.length,
+        ignoredRoles: scope.ignoredRoles.length,
+        trustedRoles: scope.trustedRoles.length,
+        logUnguarded: scope.logUnguarded,
+        staleIds,
+      };
+    })(),
+    tracking: (() => {
+      try {
+        const health = trackingHealth(guild);
+        const tagHealth = tagTrackingHealth(guild.id);
+        return { ...health, tagDrift: tagHealth.drift };
+      } catch { return null; }
+    })(),
   });
 
   const failures = checks.filter((entry) => entry.status === 'fail');

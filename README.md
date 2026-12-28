@@ -2,7 +2,7 @@
 
 ## Local
 1. Create an app at https://discord.com/developers/applications, add a bot, copy the token to `BOT_TOKEN`.
-2. Enable the **Server Members**, **Presence**, and **Message Content** privileged intents in the Developer Portal (Bot tab). Message Content is required for the `,rr` prefix commands — if it is off, Discord will refuse the login. Slash commands (`/rr`, `/config`, etc.) work either way once the bot is online.
+2. Enable the **Server Members**, **Presence**, and **Message Content** privileged intents in the Developer Portal (Bot tab). Message Content is required for the `,fg` prefix commands and FG message counting — if it is off, Discord will refuse the login. Slash commands (`/fg`, `/config`, etc.) work either way once the bot is online.
 3. Invite it with `bot`, `applications.commands`, and the permissions described below.
 4. Put your user ID in `OWNER_ID`.
 5. `npm install && npm start`
@@ -27,7 +27,7 @@ Each guild has independent settings. Run `/rep setup` to create the `Vanity VC`,
 
 Vanity-status and Server Tag rewards are separate: each adoption sends its own thank-you message, using the configured vanity channel, or the Server Tag announcement channel (then log channel, then DM) as a fallback. Tag wearers receive the Rep role when they adopt this server's tag. On a confirmed drop, a bot-granted Rep role is kept for three hours; re-adoption cancels that expiry. The bot tracks which roles it granted and will not remove a role that was already held manually. Disabling vanity rewards immediately removes tracked bot-granted Vanity VC roles.
 
-Daily Top 10 ranks connected voice time during the previous Pacific calendar day. Weekly Top 10 ranks the previous Monday-Sunday period. Bots and AFK channels are excluded; daily and weekly winners share one role, so its membership can be the union of both lists. The role is explicitly allowed to join voice channels and moderate mute/deafen/move actions, including channels with server-wide locked access. User-specific channel denies may still override the role.
+Daily Top 10 ranks connected voice time during the previous Pacific calendar day. Weekly Top 10 ranks the previous Monday-Sunday period. Bots are excluded; AFK channel time counts (per server policy); daily and weekly winners share one role, so its membership can be the union of both lists. The role is explicitly allowed to join voice channels and moderate mute/deafen/move actions, including channels with server-wide locked access. User-specific channel denies may still override the role.
 
 The voice abuse guard watches audit-log actions by Top 10 and Vanity VC reward holders. When a user reaches the configured action threshold in the rolling window, the bot removes the implicated reward roles if it granted them and attempts to restore audited mute/deafen changes. Manually assigned roles are preserved. Discord does not let the bot undo a disconnect or restore a user's previous voice connection.
 
@@ -52,22 +52,59 @@ Application commands are registered globally. Tag settings, Rep settings, Guard 
 
 ## Simple setup
 
-Run **`/setup`** first (pick a log channel, tap Done), then **`/config`** and pick a category — Server Tag, Rep / Personal Roles, Voice Rewards, Guard, Icon Cycler, Logs. `/doctor` checks permissions, hierarchy, audit-log access, storage, and config, and tells you exactly what to fix. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
+Run **`/setup`** first (pick a log channel, tap Done), then **`/config`** and pick a category — Server Tag, FG Roles, Voice Rewards, Guard, Icon Cycler, Logs. `/doctor` checks permissions, hierarchy, audit-log access, storage, and config, and tells you exactly what to fix. Each panel shows the current state with buttons/selects/modals and a Back button; only the admin who opened it can use it. The older slash commands (`/tag config`, `/rep setup|config|role`, `/guard ...`) keep working exactly as before.
 
-## Personal rep roles (`,rr`)
+## FG roles (`,fg` / `/fg`)
 
-Members wearing this server's tag can make their own personal role, bleed/greed booster-role style. Roles are created on demand (never mass-created); Discord caps a server at 250 roles, and creation fails with a clean message at the cap. Personal roles sit just below an admin-chosen anchor role (or below the bot's role) and have no permissions.
+FG roles are Bleed booster-role style personal roles, ported from the guard repo. **Eligibility:** you must be repping the server tag **or** have earned a VC perm role (Top 10 VC / Vanity VC granted by the bot — manual assignment does not count; toggle in `/config` → FG Roles, default on). Members who are neither cannot create, accept a share, or be authorised to share. Admins can override with `/fg create @member` and `/fg add @role @member`. Losing both qualifications starts the same 3-hour grace as the Rep role; re-qualifying cancels it. There is no `,rr`/`/rr` anymore — existing personal rep roles and their holders migrated into FG roles automatically.
 
-- `,rr` / `/rr view` — view your role and settings
-- `,rr create [name]` / `/rr create` — create it
-- `,rr name <name>`, `,rr color #RRGGBB`, `,rr hoist on|off`, `,rr mentionable on|off`
-- `,rr icon <emoji|https image url|clear>` (or attach an image) — role icons need a level-2 boosted server; unicode emoji works without it
-- `,rr share` / `/rr share` — post a bleed-style claim embed with Claim/Remove buttons
-- `,rr unshare [@user]`, `,rr shares`, `,rr reset`, `,rr delete` (slash equivalents exist for all)
+One **owned** FG role per member; you may hold several shared ones. Your **main** FG role is the crew your activity counts toward (first role auto-mains; accepting a share offers a switch; `/fg main <name>` / `,main <name>` switches later — points never move).
 
-Sharing: anyone can claim a shared role up to the admin's max-shares limit. If the owner drops/switches the tag, the role and its shares are kept for the same 3-hour grace as the Rep role, then removed from the owner and all holders; saved settings stay, so re-adopting the tag restores the role and its holders. Deleting the role or leaving the server also removes it from holders. Admins control enable/anchor/hoist/mentionable/icon/max-shares in `/config` → Rep, or `/rr config`.
+- `,fg` / `/fg view` — view your FG role
+- `,fg create [name]` / `/fg create` — create it (color from your profile picture)
+- `/fg base @role` (admin) — FG roles sit just under the base role
+- `,fg color <hex> [hex]` — one color solid, two gradient; also `random`, `holographic`, `dominant`. Gradients/holographic need the Enhanced Role Styles perk (3 boosts); without it the role goes solid in the first color and the bot says so
+- `,fg rename <name>`, `,fg icon <emoji|image url|clear>`, `,fg hoist on|off`, `,fg mentionable on|off`
+- `,fg share <name>` — offer embed that pings them with **Approve/Decline** (5 minutes; eligibility re-checked at click)
+- `,fg kick <name>`, `,fg drop`, `,fg members`, `,fg remove` (Yes/No confirm), `,fg reset`
+- `,fg auth add|remove|list <name>` — authorised sharers, max 5, owner can't be removed; an FG owner can only share their own role
+- `/fg add @role @member`, `/fg list`, `/fg cleanup` (admin)
 
-Prefix commands need the Message Content intent (see Local setup). Slash `/rr` commands do not.
+Prefix commands need the Message Content intent. Slash `/fg` commands do not.
+
+## FG leaderboard, board, voice channels
+
+- `/fg top [1d|7d|14d|30d]` / `,fg top` — Bleed-style crew leaderboard with page buttons (daily/weekly/monthly are aliases for 1d/7d/30d). Pages are rolling last-N calendar days in the configured timezone (default Pacific, `/config` → FG Roles). Score: 1 pt per message, 2 pts per VC minute. `/tag leaderboard` has the same 1d/7d/14d/30d pages for rep streaks.
+- `/fg me [@user]` — activity card with 1d/7d/14d/30d pages and all-time rank in crew.
+- `/fg board setup [#channel] [page]` / `off` / `emotes` (admin) — public board message refreshing every 30s, editing only when content changed, backing off on rate limits, reposting if deleted, clean-disabling if the channel is gone. Custom rank emotes via modal.
+- `/fg vc setup [#category]` / `rotate` / `off` (admin) — weekly voice channels for the top 7 crews by last-7-days score: everyone can see, only holders + admins can join.
+
+**Counting policy:** everything human counts — spam messages, AFK channel time, muted/deafened/solo voice. Only bots and duplicate gateway events are excluded. Message **counts only** are stored, never content. Deleted messages decrement if they were counted (within 30 days); edits never recount.
+
+## Tracking design
+
+One tracking layer for text, voice, and repping:
+
+- **Append-only event log** (`fg_activity`, `tag_events`) with idempotency keys (message ID, voice-session segment, tag transition) + **materialized daily aggregates** (`fg_daily`, guild-timezone day keys) written in the same transaction. Leaderboards read aggregates + provisional open-voice time, so 1d/7d/14d/30d pages stay fast.
+- **Voice** reuses the existing session tracker: durable sessions with 60s heartbeat, restart reconciliation against actual voice states (closed at last heartbeat — no phantom time, no double-count), channel moves split intervals, stream/video seconds tracked separately. Top 10 VC reads the same sessions (AFK included).
+- **Repping:** confirmed transitions only — unknown/null tag data never breaks a streak. Adoption/drop events are logged append-only and backfilled from existing state without resetting anyone; streaks can be recomputed from the log. The 15-minute reconciliation sweep self-heals missed events.
+- **Health/repair:** `/doctor` checks stale open sessions, aggregate drift, and tag-log drift. `/fg repair confirm:true` (admin) rebuilds daily aggregates from the event log. Raw events compact after 400 days; daily aggregates are permanent (dedupe keys live on raw rows, bounding dedupe memory).
+
+Limits, honestly: voice time is accurate to the heartbeat (~1 minute) across restarts; a session crossing midnight is split at timezone midnights when credited; message counting needs the Message Content intent; activity only counts from when tracking started.
+
+## Guard granularity: presets, sub-toggles, exemptions
+
+`/config` → Guard decides exactly what is guarded so the guard isn't a bother:
+
+- **Presets (one tap):** Light (server name/vanity/dangerous roles + deletes only), Standard (everything except emoji/sticker/webhook edits and minor server settings), Strict (everything — the original default). The panel shows the current preset or Custom. Existing servers keep their exact current behavior on upgrade (they read as Strict/Custom, never silently weakened).
+- **Sub-toggles per module:** channels (create/delete/edit/permission overwrites), roles (create/delete/edit/dangerous grants), server settings (name/icon/vanity/banner/description/other), emojis, stickers, webhooks (create/delete/edit). Partial edits revert only the guarded part.
+- **Exemptions:** ignored channels, ignored categories (e.g. ignore your **ticket category** so ticket channel creates/edits are never reverted), ignored roles, and trusted roles (anyone with the role counts as allowlisted; panic still suspends them). Pickers + counts + View lists in the panel.
+- Unguarded actions are never reverted and never DM anyone; optionally they leave a quiet DB-only log entry (toggle, default off). Guarded behavior is unchanged: owner/allowlist/trusted pass, everyone else and unverified actors revert.
+- Backups export/import carry preset/sub-toggles/exemptions (IDs that don't exist in the target server are dropped; the baseline is never exported/imported). `/doctor` reports preset, exemption counts, and stale IDs. `/guard status` shows the full scope.
+
+## Embed style
+
+All embeds follow the guard/FG repo style: no color/accent bar, no author, no footer, no timestamp, plain title, one field per item; small replies are description-only. Activity boards are the one exception (author/thumbnail/window footer + rank badges are the Bleed look). Config panels keep the Antinuke layout.
 
 ## Voice roles are separate
 
@@ -86,28 +123,28 @@ Files are stored byte-for-byte under `DATA_DIR/icons/` — never re-encoded — 
 
 
 ## Phase 2: setup, doctor, backups, help
-- `/setup` — one wizard: log channel, toggles for Tag / Rep+Personal / Voice / Guard / Icon, Done. Guard baseline is only saved after an explicit confirm. Safe to re-run.
-- `/doctor` — admin health check (also a button in `/config`): missing permissions by name, role hierarchy, audit-log access actually tested, DB/`DATA_DIR` persistence, config completeness, icon files, guard baseline. Message Content intent cannot be detected directly — if `,rr` replies, it is on.
+- `/setup` — one wizard: log channel, toggles for Tag / FG / Voice / Guard / Icon, Done. Guard baseline is only saved after an explicit confirm. Safe to re-run.
+- `/doctor` — admin health check (also a button in `/config`): missing permissions by name, role hierarchy, audit-log access actually tested, DB/`DATA_DIR` persistence, config completeness, icon files, guard baseline. Message Content intent cannot be detected directly — if `,fg` replies, it is on.
 - `/backup create|list|restore|export|import` — owner-only. Daily scheduled backups under `DATA_DIR/backups` (keeps 10) with DB + icons + config; restore takes a pre-restore snapshot first and asks to confirm. Export is a JSON file with no secrets; import validates it, confirms, and only keeps role/channel IDs that exist in the target server, so setups clone cleanly.
 - `/help` and `,help` — bleed-style category menu. Admin categories only show to admins.
 - User arguments everywhere accept @mention, user ID, username, display name, or server nickname (case-insensitive); ambiguous names get a pick-list instead of a guess. People are shown as **Display Name** (@username), never a raw ID alone.
 
 ## Guard: trusted bots, dry run, panic, bleed alerts
-Guard DMs and log embeds are bleed-style: dark embed, ⚠️ title, divider, quoted summary naming the server, actor, target, and exactly what the bot did, plus how to allowlist if it was legit. Bursts are deduped/aggregated into one embed instead of a DM per channel.
+Guard DMs and log messages use the guard-repo embed style (plain title, no color/footer/timestamp) naming the server, actor, target, and exactly what the bot did, plus how to allowlist if it was legit. Bursts are deduped/aggregated into one embed instead of a DM per channel.
 - **Trusted bots** (`/guard trusted add <bot>`, or `/config` → Guard): ticket bots and similar apps whose channel/role changes are accepted and update the baseline instead of being reverted.
 - **Dry run** (`/guard dry-run`): logs/DMs what *would* have been reverted, changes nothing, baseline untouched.
 - **Panic** (`/guard panic`, `/guard panic-off`): snapshots current state, restores the baseline now, and for 60 minutes only the server owner + configured `OWNER_ID` may change guarded settings (allowlist and trusted bots are suspended). Reversible with panic-off.
 - Unverified actors: audit entries are matched by target + action + tight time window with retries; if still unverified, the change is reverted and the alert says what was reverted.
 
 ## Logs — everything is logged
-Every subsystem logs through one central logger: guard detections/reverts/dry-run, allowlist/trusted-bot changes, config changes (who changed what), setup/doctor/backup/restore/import/export, tag adopt/drop/sync, rep/personal role create/edit/share/claim/remove/expire/cleanup, milestone/tier grants, voice Top 10/Vanity grants/removals/abuse suspensions, icon add/remove/cycle/pause/errors, admin command usage (toggleable), errors with error IDs, startup/shutdown/reconnect, and permission failures.
+Every subsystem logs through one central logger: guard detections/reverts/dry-run, allowlist/trusted-bot changes, config changes (who changed what), setup/doctor/backup/restore/import/export, tag adopt/drop/sync, FG role create/edit/share/accept/kick/drop/remove/expire/cleanup, board/VC rotation, tracking repair, milestone/tier grants, voice Top 10/Vanity grants/removals/abuse suspensions, icon add/remove/cycle/pause/errors, admin command usage (toggleable), errors with error IDs, startup/shutdown/reconnect, and permission failures.
 - **Audit trail:** every event is stored in the `bot_logs` DB table (guild, category, action, actor, target, details, timestamp) even if no log channel is set or a channel send fails. View it with `/logs view [category] [page]` (admin/owner, paginated, category filter).
 - **Log channel:** `/config` → Logs (Antinuke-style panel): pick the channel, toggle categories — guard, roles, icon, milestones, backup, doctor, tag, config, setup, voice, errors, system, commands — all on by default. Toggles control channel posting; the DB audit trail keeps everything. Bursts dedupe/aggregate; transient send failures retry.
 - Actors/targets show as **Display Name** (@username); server name is bold; the action taken is stated plainly. Secrets, tokens, message content, and DMs are never logged (secret-looking values are redacted). DB logs prune after a configurable retention (default 90 days) in the cleanup sweep. `/doctor` and `/config` surface it when no log channel is set.
 
 ## Streaks, tiers, milestones
-Tag wearing time is tracked (current streak + total days). `/tag leaderboard` shows current-streak and weekly top reppers. Milestone roles at 7/30/90 days (auto-created or admin-assigned, `/config` → Rep toggles). Rep tiers by streak — Bronze (0d), Silver (7d), Gold (30d), Diamond (90d) — gate personal-role hoist/icon/share slots; existing personal-role owners are grandfathered and keep every perk they had. Dropping the tag sends one welcome-back DM: the Rep/personal role expires in 3 hours and re-adding the tag keeps it (toggle/template in config settings).
-Personal-role anti-abuse: staff-impersonating names blocked (plus a configurable blocklist), mentionable off by default, cooldowns on rename/color/share edits. Orphan cleanup runs on a schedule and on member-leave: personal roles of members who left or dropped past grace, stale shares, and deleted-role rows are cleaned — only roles the bot created/tracks are ever deleted.
+Tag wearing time is tracked (current streak + total days). `/tag leaderboard` shows rep streaks with 1d/7d/14d/30d pages. Milestone roles at 7/30/90 days (auto-created or admin-assigned, `/config` → Rep toggles). Rep tiers by streak — Bronze (0d), Silver (7d), Gold (30d), Diamond (90d) — gate FG role hoist/icon/holder slots; existing FG role owners are grandfathered and keep every perk they had. Dropping the tag sends one welcome-back DM: the Rep/FG role expires in 3 hours and re-adding the tag keeps it (toggle/template in config settings).
+FG role anti-abuse: staff-impersonating names blocked (plus a configurable blocklist), mentionable off by default, cooldowns on rename/color/share edits. Orphan cleanup runs on a schedule and on member-leave: FG roles of members who left or dropped past grace, stale shares, and deleted-role rows are cleaned — only roles the bot created/tracks are ever deleted.
 
 ## Removed: user token
 `/token` and all user-token storage were removed. Any legacy `token.txt` is deleted on boot and token tables are dropped; other data is untouched. The bot only ever uses its own bot token.

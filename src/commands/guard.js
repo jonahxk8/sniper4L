@@ -5,7 +5,7 @@ import { BotError } from '../errors.js';
 import { checkManageGuild } from '../permissions.js';
 import { logEvent } from '../logs.js';
 import {
-  GUARD_MODULES,
+  GUARD_MODULES, GUARD_SUBTOGGLES,
   addGuardAllowlistUser,
   addGuardTrustedBot,
   endPanic,
@@ -104,15 +104,36 @@ async function nameList(client, guild, ids, emptyText) {
 }
 
 function modulesField(guildId) {
-  return GUARD_MODULES
-    .map((m) => `${m.label}: **${isGuardModuleEnabled(guildId, m.value) ? 'On' : 'Off'}**`)
-    .join('\n');
+  const settings = guardSettings(guildId);
+  return GUARD_MODULES.map((m) => {
+    const subs = GUARD_SUBTOGGLES[m.value];
+    const subText = subs
+      ? ` (${subs.map((sub) => `${sub.label}: ${settings.sub[m.value]?.[sub.value] !== false ? 'on' : 'off'}`).join(', ')})`
+      : '';
+    return `${m.label}: **${isGuardModuleEnabled(guildId, m.value) ? 'On' : 'Off'}**${subText}`;
+  }).join('\n').slice(0, 1024);
+}
+
+function exemptionsField(guild) {
+  const settings = guardSettings(guild.id);
+  const channels = (ids) => ids.length
+    ? ids.map((id) => guild.channels.cache.has(id) ? `<#${id}>` : id).join(' ') : 'None';
+  const roles = (ids) => ids.length
+    ? ids.map((id) => guild.roles.cache.has(id) ? `<@&${id}>` : id).join(' ') : 'None';
+  return [
+    `Preset: **${settings.preset}**`,
+    `Ignored channels: ${channels(settings.ignoredChannels)}`,
+    `Ignored categories: ${channels(settings.ignoredCategories)}`,
+    `Ignored roles: ${roles(settings.ignoredRoles)}`,
+    `Trusted roles: ${roles(settings.trustedRoles)}`,
+    `Log unguarded actions: ${settings.logUnguarded ? 'On (DB only)' : 'Off'}`,
+  ].join('\n').slice(0, 1024);
 }
 
 function panicText(guildId) {
   const settings = guardSettings(guildId);
   return isPanicActive(guildId)
-    ? `Active until <t:${Math.floor(settings.panicUntil / 1000)}:F> — allowlist, trusted bots, and dry-run are suspended. End it with \`/guard panic-off\`.`
+    ? `Active until <t:${Math.floor(settings.panicUntil / 1000)}:F> — allowlist, trusted bots/roles, and dry-run are suspended. End it with \`/guard panic-off\`.`
     : 'Off';
 }
 
@@ -251,7 +272,7 @@ export async function execute(interaction, client) {
     return editReply(bleedEmbed(client, {
       title: 'Guard Panic Lockdown',
       alert: true,
-      summary: `Panic lockdown is active in **${guild.name}** until <t:${Math.floor(result.panicUntil / 1000)}:F>. Only the server owner, the configured bot owner, and this bot may change guarded settings — the allowlist, trusted bots, and dry-run are suspended, and unverified changes are reverted. The saved baseline was restored now. End it early with \`/guard panic-off\`; it also expires on its own.`,
+      summary: `Panic lockdown is active in **${guild.name}** until <t:${Math.floor(result.panicUntil / 1000)}:F>. Only the server owner, the configured bot owner, and this bot may change guarded settings — the allowlist, trusted bots/roles, and dry-run are suspended, and unverified changes are reverted. The saved baseline was restored now. End it early with \`/guard panic-off\`; it also expires on its own.`,
       fields: [
         { name: 'Restored', value: String(result.restored), inline: true },
         { name: 'Skipped (already matching/off)', value: String(result.skipped), inline: true },
@@ -303,6 +324,7 @@ export async function execute(interaction, client) {
       { name: 'Vanity URL', value: config.vanity_code ? `discord.gg/${config.vanity_code}` : 'None saved', inline: true },
       { name: 'Channels/categories', value: String(config.channel_snapshot.channels.length), inline: true },
       { name: 'Modules', value: modulesField(guildId), inline: false },
+      { name: 'Preset / exemptions', value: exemptionsField(guild), inline: false },
       { name: 'Dry run', value: dryRunText(guildId), inline: false },
       { name: 'Panic lockdown', value: panicText(guildId), inline: false },
       {

@@ -6,7 +6,7 @@ import { logEvent, pruneOldBotLogs } from './logs.js';
 import { canManageRole } from './permissions.js';
 import { markBotAction } from './botActions.js';
 
-// Orphan cleanup for personal rep roles (phase 2, item 7).
+// Orphan cleanup for FG roles (phase 2, item 7).
 // Only roles recorded in personal_roles are ever deleted. Saved settings
 // (name/color/icon/...) are kept, so re-adopting the tag recreates the role.
 
@@ -76,7 +76,7 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
     if (!eligible) continue;
 
     if (action === 'delete-role') {
-      // Never delete a role that is not the tracked personal role, and
+      // Never delete a role that is not the tracked FG role, and
       // never fight hierarchy: leave the row for the next sweep instead.
       if (!role || role.id !== row.role_id || !canManageRole(guild, role).ok) {
         counts.skipped++;
@@ -87,11 +87,11 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
         const { member } = await fetchMemberState(guild, share.user_id);
         if (member?.roles?.cache?.has(role.id)) {
           markBotAction(guild.id, 'member-role', share.user_id);
-          await member.roles.remove(role, 'Orphan personal rep role cleanup').catch(() => {});
+          await member.roles.remove(role, 'Orphan FG role cleanup').catch(() => {});
         }
       }
       markBotAction(guild.id, 'role-delete', role.id);
-      const deleted = await role.delete('Orphan personal rep role cleanup')
+      const deleted = await role.delete('Orphan FG role cleanup')
         .then(() => true).catch(() => false);
       if (!deleted) { counts.skipped++; continue; }
       counts.rolesDeleted++;
@@ -120,7 +120,7 @@ export async function cleanupOrphans(client, guild, { now = Date.now() } = {}) {
   if (total > 0) {
     logEvent(client, guild, 'roles', {
       title: 'Orphan cleanup',
-      summary: `Cleaned up orphan personal rep roles in **${guild.name}**: `
+      summary: `Cleaned up orphan FG roles in **${guild.name}**: `
         + `${counts.rolesDeleted} role${counts.rolesDeleted === 1 ? '' : 's'} deleted, `
         + `${counts.sharesRemoved} share${counts.sharesRemoved === 1 ? '' : 's'} removed, `
         + `${counts.rowsCleaned} row${counts.rowsCleaned === 1 ? '' : 's'} cleaned.`,

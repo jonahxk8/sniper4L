@@ -1,46 +1,47 @@
-import { EmbedBuilder } from 'discord.js';
+import {
+  ContainerBuilder, MessageFlags, TextDisplayBuilder,
+} from 'discord.js';
 import { BotError } from './errors.js';
+import { embedText, makeEmbed } from './ui.js';
 
-// Bleed-style visual language: dark embed, bold title (warning sign on
-// alerts), thin divider, blockquote summary with bold server/actor/target,
-// then clean detail fields only where useful.
+// Embed style follows jonahxk8/guard (wild/embeds.ts): no color, no
+// author, no footer, no timestamp, plain title, fields per item.
+// bleedEmbed() is the embed edition; bleedPayload() is the Components
+// V2 container edition for message sends / DMs / prefix replies (no
+// accent color = no side bar). Activity boards may pass footerText /
+// authorName / thumbnail — the one guard-sanctioned exception.
 export const BLEED_DARK = 0x2b2d31;
-export const DIVIDER = '─'.repeat(24);
+// Kept for compatibility; no longer rendered.
+export const DIVIDER = '';
+export const LEADERBOARD_DIVIDER = '─'.repeat(24);
 
 export function bleedDescription(summary) {
-  const text = String(summary ?? '').trim();
-  return `${DIVIDER}\n> ${text.replace(/\n/g, '\n> ')}`.slice(0, 4096);
+  return String(summary ?? '').trim().slice(0, 4096);
+}
+
+export function bleedText({ title, summary, fields = [], footer = null } = {}) {
+  return embedText({ title, description: summary, fields, footer });
 }
 
 export function bleedEmbed(client, {
-  title, summary, fields = [], accent = BLEED_DARK, footer = null,
-  alert = false, thumbnail = null, timestamp = true,
+  title, summary, description, fields = [], thumbnail = null,
+  footerText = null, authorName = null,
 } = {}) {
-  const cleanTitle = String(title ?? 'Server Bot').replace(/^⚠️\s*/, '').slice(0, 240);
-  const embed = new EmbedBuilder()
-    .setTitle(alert ? `⚠️ ${cleanTitle}` : cleanTitle)
-    .setColor(accent)
-    .setDescription(bleedDescription(summary));
-  if (client?.user?.username) {
-    embed.setAuthor({
-      name: client.user.username,
-      iconURL: client.user.avatarURL?.() ?? undefined,
-    });
-  }
-  const usable = fields.filter((f) => f && f.value !== null && f.value !== undefined && String(f.value).length)
-    .slice(0, 25);
-  for (const field of usable) {
-    embed.addFields({
-      name: String(field.name).slice(0, 256),
-      value: String(field.value).slice(0, 1024),
-      inline: field.inline ?? true,
-    });
-  }
-  if (thumbnail) embed.setThumbnail(thumbnail);
-  if (footer) embed.setFooter({ text: String(footer).slice(0, 2048) });
-  if (timestamp) embed.setTimestamp();
-  return embed;
+  return makeEmbed(client, {
+    title, description: description ?? summary, fields, thumbnail,
+    footerText, authorName,
+  });
 }
+
+export function bleedPayload(client, options = {}, components = []) {
+  const container = new ContainerBuilder();
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent((bleedText(options) || ' ').slice(0, 4000)),
+  );
+  for (const row of components) container.addActionRowComponents(row);
+  return { components: [container], flags: MessageFlags.IsComponentsV2 };
+}
+export const bleedContainer = bleedPayload;
 
 // "Display Name (@username)" — never a raw ID alone when a name is known.
 export function personLabel(person) {

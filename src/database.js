@@ -280,6 +280,38 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_personal_shares_owner ON personal_role_shares(guild_id, owner_id);
   CREATE INDEX IF NOT EXISTS idx_personal_shares_user ON personal_role_shares(guild_id, user_id);
+  CREATE TABLE IF NOT EXISTS personal_role_auth (
+    guild_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, owner_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_personal_auth_user ON personal_role_auth(guild_id, user_id);
+  CREATE TABLE IF NOT EXISTS fg_mains (
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS fg_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+    role_id TEXT, role_name TEXT, kind TEXT NOT NULL,
+    amount INTEGER NOT NULL, at INTEGER NOT NULL, dedupe_key TEXT UNIQUE
+  );
+  CREATE INDEX IF NOT EXISTS idx_fg_activity_guild_at ON fg_activity(guild_id, at);
+  CREATE INDEX IF NOT EXISTS idx_fg_activity_owner ON fg_activity(guild_id, owner_id, at);
+  CREATE TABLE IF NOT EXISTS fg_daily (
+    guild_id TEXT NOT NULL, day_key TEXT NOT NULL, user_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL, kind TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, day_key, user_id, owner_id, kind)
+  );
+  CREATE INDEX IF NOT EXISTS idx_fg_daily_guild_day ON fg_daily(guild_id, day_key);
+  CREATE TABLE IF NOT EXISTS tag_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, event TEXT NOT NULL,
+    at INTEGER NOT NULL, dedupe_key TEXT UNIQUE, details_json TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_tag_events_guild_user ON tag_events(guild_id, user_id, at);
 
   CREATE TABLE IF NOT EXISTS icon_config (
     guild_id TEXT PRIMARY KEY,
@@ -390,7 +422,22 @@ for (const [col, def] of Object.entries({
   last_drop_at: 'INTEGER',
   welcome_dm_drop_at: 'INTEGER',
 })) if (!tagMemberColumns.has(col)) db.exec(`ALTER TABLE guild_tag_member ADD COLUMN ${col} ${def}`);
+for (const [col, def] of Object.entries({
+  fg_qualified_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_qualified: 'INTEGER NOT NULL DEFAULT 0',
+  fg_checked_at: 'INTEGER',
+  fg_stream_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_video_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_streaming: 'INTEGER NOT NULL DEFAULT 0',
+  fg_video: 'INTEGER NOT NULL DEFAULT 0',
+})) if (!voiceSessionColumns.has(col)) db.exec(`ALTER TABLE voice_sessions ADD COLUMN ${col} ${def}`);
 const personalColumns = new Set(db.prepare('PRAGMA table_info(personal_roles)').all().map((c) => c.name));
+if (!personalColumns.has('color2')) {
+  db.exec('ALTER TABLE personal_roles ADD COLUMN color2 TEXT');
+}
+if (!personalColumns.has('fg_exempt')) {
+  db.exec('ALTER TABLE personal_roles ADD COLUMN fg_exempt INTEGER NOT NULL DEFAULT 0');
+}
 if (!personalColumns.has('grandfathered')) {
   db.exec('ALTER TABLE personal_roles ADD COLUMN grandfathered INTEGER NOT NULL DEFAULT 0');
   db.exec('UPDATE personal_roles SET grandfathered = 1');
@@ -617,10 +664,36 @@ export function heartbeatVoiceSession(guildId, userId, seenAt = Date.now()) {
   db.prepare('UPDATE voice_sessions SET last_seen_at = ? WHERE guild_id = ? AND user_id = ?')
     .run(seenAt, guildId, userId);
 }
+export function updateVoiceQualification(guildId, userId, qualified, at = Date.now(),
+  { streaming = false, video = false } = {}) {
+  const session = db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?').get(guildId, userId);
+  if (!session) return null;
+  const elapsed = session.fg_checked_at
+    ? Math.max(0, Math.min(150, Math.floor((at - session.fg_checked_at) / 1000))) : 0;
+  const seconds = (session.fg_qualified_seconds ?? 0) + (session.fg_qualified ? elapsed : 0);
+  const streamSeconds = (session.fg_stream_seconds ?? 0) + (session.fg_streaming ? elapsed : 0);
+  const videoSeconds = (session.fg_video_seconds ?? 0) + (session.fg_video ? elapsed : 0);
+  db.prepare(`UPDATE voice_sessions SET fg_qualified_seconds = ?, fg_qualified = ?,
+    fg_stream_seconds = ?, fg_video_seconds = ?, fg_streaming = ?, fg_video = ?,
+    fg_checked_at = ?, last_seen_at = ? WHERE guild_id = ? AND user_id = ?`)
+    .run(seconds, qualified ? 1 : 0, streamSeconds, videoSeconds,
+      streaming ? 1 : 0, video ? 1 : 0, at, at, guildId, userId);
+  return {
+    ...session, fg_qualified_seconds: seconds, fg_qualified: qualified ? 1 : 0,
+    fg_stream_seconds: streamSeconds, fg_video_seconds: videoSeconds,
+    fg_streaming: streaming ? 1 : 0, fg_video: video ? 1 : 0, fg_checked_at: at,
+  };
+}
 
 export function closeVoiceSession(guildId, userId, endedAt = Date.now()) {
   const session = db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?').get(guildId, userId);
   if (!session) return null;
+  if (session.fg_checked_at) {
+    const elapsed = Math.max(0, Math.min(150, Math.floor((endedAt - session.fg_checked_at) / 1000)));
+    if (session.fg_qualified) session.fg_qualified_seconds = (session.fg_qualified_seconds ?? 0) + elapsed;
+    if (session.fg_streaming) session.fg_stream_seconds = (session.fg_stream_seconds ?? 0) + elapsed;
+    if (session.fg_video) session.fg_video_seconds = (session.fg_video_seconds ?? 0) + elapsed;
+  }
   db.transaction(() => {
     db.prepare('DELETE FROM voice_sessions WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
     if (endedAt > session.started_at) {
@@ -793,19 +866,19 @@ export function listPersonalRoles(guildId) {
 export function upsertPersonalRole(guildId, userId, patch) {
   const current = getPersonalRole(guildId, userId);
   const value = {
-    role_id: null, name: null, color: null, hoist: 0, mentionable: 0,
+    role_id: null, name: null, color: null, color2: null, fg_exempt: 0, hoist: 0, mentionable: 0,
     icon_url: null, unicode_emoji: null, share_open: 0, active: 0, remove_after: null,
     ...(current ?? {}), ...patch,
   };
   db.prepare(`
-    INSERT INTO personal_roles (guild_id, user_id, role_id, name, color, hoist, mentionable, icon_url, unicode_emoji, share_open, active, remove_after, created_at, updated_at)
-    VALUES (@guildId, @userId, @roleId, @name, @color, @hoist, @mentionable, @iconUrl, @emoji, @shareOpen, @active, @removeAfter, @createdAt, @updatedAt)
-    ON CONFLICT(guild_id, user_id) DO UPDATE SET role_id=excluded.role_id, name=excluded.name, color=excluded.color,
+    INSERT INTO personal_roles (guild_id, user_id, role_id, name, color, color2, fg_exempt, hoist, mentionable, icon_url, unicode_emoji, share_open, active, remove_after, created_at, updated_at)
+    VALUES (@guildId, @userId, @roleId, @name, @color, @color2, @fgExempt, @hoist, @mentionable, @iconUrl, @emoji, @shareOpen, @active, @removeAfter, @createdAt, @updatedAt)
+    ON CONFLICT(guild_id, user_id) DO UPDATE SET role_id=excluded.role_id, name=excluded.name, color=excluded.color, color2=excluded.color2, fg_exempt=excluded.fg_exempt,
       hoist=excluded.hoist, mentionable=excluded.mentionable, icon_url=excluded.icon_url,
       unicode_emoji=excluded.unicode_emoji, share_open=excluded.share_open, active=excluded.active,
       remove_after=excluded.remove_after, updated_at=excluded.updated_at
   `).run({
-    guildId, userId, roleId: value.role_id, name: value.name, color: value.color,
+    guildId, userId, roleId: value.role_id, name: value.name, color: value.color, color2: value.color2 ?? null, fgExempt: value.fg_exempt ? 1 : 0,
     hoist: value.hoist ? 1 : 0, mentionable: value.mentionable ? 1 : 0,
     iconUrl: value.icon_url, emoji: value.unicode_emoji,
     shareOpen: value.share_open ? 1 : 0, active: value.active ? 1 : 0,
@@ -817,6 +890,7 @@ export function upsertPersonalRole(guildId, userId, patch) {
 export function deletePersonalRole(guildId, userId) {
   db.transaction(() => {
     db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ?').run(guildId, userId);
+    db.prepare('DELETE FROM personal_role_auth WHERE guild_id = ? AND owner_id = ?').run(guildId, userId);
     db.prepare('DELETE FROM personal_roles WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
   });
 }
@@ -837,6 +911,121 @@ export function removePersonalShare(guildId, ownerId, userId) {
 }
 export function clearPersonalShares(guildId, ownerId) {
   db.prepare('DELETE FROM personal_role_shares WHERE guild_id = ? AND owner_id = ?').run(guildId, ownerId);
+}
+export function listPersonalSharesForUser(guildId, userId) {
+  return db.prepare('SELECT * FROM personal_role_shares WHERE guild_id = ? AND user_id = ? ORDER BY created_at').all(guildId, userId);
+}
+export function listPersonalAuth(guildId, ownerId) {
+  return db.prepare('SELECT * FROM personal_role_auth WHERE guild_id = ? AND owner_id = ? ORDER BY created_at').all(guildId, ownerId);
+}
+export function listPersonalAuthForUser(guildId, userId) {
+  return db.prepare('SELECT * FROM personal_role_auth WHERE guild_id = ? AND user_id = ? ORDER BY created_at').all(guildId, userId);
+}
+export function addPersonalAuth(guildId, ownerId, userId) {
+  db.prepare(`INSERT INTO personal_role_auth (guild_id, owner_id, user_id, created_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, owner_id, user_id) DO NOTHING`).run(guildId, ownerId, userId, Date.now());
+  return listPersonalAuth(guildId, ownerId);
+}
+export function removePersonalAuth(guildId, ownerId, userId) {
+  return db.prepare('DELETE FROM personal_role_auth WHERE guild_id = ? AND owner_id = ? AND user_id = ?')
+    .run(guildId, ownerId, userId).changes > 0;
+}
+export function clearPersonalAuth(guildId, ownerId) {
+  db.prepare('DELETE FROM personal_role_auth WHERE guild_id = ? AND owner_id = ?').run(guildId, ownerId);
+}
+
+// --- FG mains + activity (phase 3) ---
+export function getFgMain(guildId, userId) {
+  return db.prepare('SELECT owner_id FROM fg_mains WHERE guild_id = ? AND user_id = ?')
+    .get(guildId, userId)?.owner_id ?? null;
+}
+export function setFgMain(guildId, userId, ownerId) {
+  if (!ownerId) {
+    db.prepare('DELETE FROM fg_mains WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+    return null;
+  }
+  db.prepare(`INSERT INTO fg_mains (guild_id, user_id, owner_id, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id) DO UPDATE SET owner_id=excluded.owner_id, updated_at=excluded.updated_at`)
+    .run(guildId, userId, ownerId, Date.now());
+  return ownerId;
+}
+export function clearFgMainsForOwner(guildId, ownerId) {
+  return db.prepare('DELETE FROM fg_mains WHERE guild_id = ? AND owner_id = ?').run(guildId, ownerId).changes;
+}
+export function insertFgActivity({ guildId, userId, ownerId, roleId = null, roleName = null,
+  kind, amount, at = Date.now(), dedupeKey = null }) {
+  const info = db.prepare(`INSERT INTO fg_activity
+    (guild_id, user_id, owner_id, role_id, role_name, kind, amount, at, dedupe_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING`)
+    .run(guildId, userId, ownerId, roleId, roleName, kind, Math.trunc(amount), at, dedupeKey);
+  return info.changes > 0;
+}
+// Append-only event + materialized daily aggregate, one transaction.
+// dayKey is the guild-timezone calendar day (YYYY-MM-DD) of `at`.
+export function insertFgActivityAggregated(event, dayKey) {
+  let inserted = false;
+  db.transaction(() => {
+    inserted = insertFgActivity(event);
+    if (!inserted) return;
+    db.prepare(`INSERT INTO fg_daily (guild_id, day_key, user_id, owner_id, kind, amount)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(guild_id, day_key, user_id, owner_id, kind)
+      DO UPDATE SET amount = amount + excluded.amount`)
+      .run(event.guildId, dayKey, event.userId, event.ownerId, event.kind, Math.trunc(event.amount));
+  });
+  return inserted;
+}
+export function getFgActivityByDedupe(dedupeKey) {
+  return db.prepare('SELECT * FROM fg_activity WHERE dedupe_key = ?').get(dedupeKey) ?? null;
+}
+export function listFgDaily(guildId, fromDayKey, toDayKey = '9999-12-31') {
+  return db.prepare(`SELECT day_key, user_id, owner_id, kind, amount FROM fg_daily
+    WHERE guild_id = ? AND day_key >= ? AND day_key <= ?`).all(guildId, fromDayKey, toDayKey);
+}
+export function rebuildFgDaily(guildId, dayKeyFor) {
+  const rows = db.prepare('SELECT * FROM fg_activity WHERE guild_id = ? ORDER BY at').all(guildId);
+  db.transaction(() => {
+    db.prepare('DELETE FROM fg_daily WHERE guild_id = ?').run(guildId);
+    const insert = db.prepare(`INSERT INTO fg_daily (guild_id, day_key, user_id, owner_id, kind, amount)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(guild_id, day_key, user_id, owner_id, kind)
+      DO UPDATE SET amount = amount + excluded.amount`);
+    for (const row of rows) {
+      insert.run(guildId, dayKeyFor(row.at), row.user_id, row.owner_id, row.kind, row.amount);
+    }
+  });
+  return rows.length;
+}
+export function fgAggregateDrift(guildId) {
+  const events = db.prepare(`SELECT kind, COALESCE(SUM(amount),0) AS total FROM fg_activity
+    WHERE guild_id = ? GROUP BY kind`).all(guildId);
+  const daily = db.prepare(`SELECT kind, COALESCE(SUM(amount),0) AS total FROM fg_daily
+    WHERE guild_id = ? GROUP BY kind`).all(guildId);
+  const byKind = (rows) => Object.fromEntries(rows.map((r) => [r.kind, r.total]));
+  const a = byKind(events); const b = byKind(daily);
+  const kinds = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  return kinds.filter((kind) => (a[kind] ?? 0) !== (b[kind] ?? 0))
+    .map((kind) => ({ kind, events: a[kind] ?? 0, daily: b[kind] ?? 0 }));
+}
+export function pruneFgActivity(olderThanMs, now = Date.now()) {
+  // Raw events compact after retention; daily aggregates are permanent.
+  // Dedupe keys live on raw rows, so retention bounds dedupe memory.
+  return db.prepare('DELETE FROM fg_activity WHERE at < ?').run(now - olderThanMs).changes;
+}
+export function insertTagEvent({ guildId, userId, event, at = Date.now(), dedupeKey = null, details = null }) {
+  const info = db.prepare(`INSERT INTO tag_events (guild_id, user_id, event, at, dedupe_key, details_json)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING`)
+    .run(guildId, userId, event, at, dedupeKey, details ? JSON.stringify(details) : null);
+  return info.changes > 0;
+}
+export function listTagEvents(guildId, userId = null) {
+  return userId
+    ? db.prepare('SELECT * FROM tag_events WHERE guild_id = ? AND user_id = ? ORDER BY at, id').all(guildId, userId)
+    : db.prepare('SELECT * FROM tag_events WHERE guild_id = ? ORDER BY at, id').all(guildId);
+}
+export function listFgActivity(guildId, start, end) {
+  return db.prepare(`SELECT user_id, owner_id, role_id, role_name, kind, amount, at
+    FROM fg_activity WHERE guild_id = ? AND at >= ? AND at < ?`).all(guildId, start, end);
 }
 
 // --- Server icon cycler (additive) ---

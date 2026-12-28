@@ -29,7 +29,7 @@ const STATE_TTL_MS = 15 * 60 * 1000;
 const LOG_CHANNEL_NAMES = ['bot-logs', 'server-logs', 'sniper-logs', 'mod-logs', 'logs'];
 const MODULES = Object.freeze([
   { key: 'tag', label: 'Server Tag', subtext: 'Tag detection, reward role, adoption logs' },
-  { key: 'rep', label: 'Rep / Personal Roles', subtext: 'Shared Rep role plus personal roles for tag wearers' },
+  { key: 'rep', label: 'FG Roles', subtext: 'Shared Rep role plus FG roles for tag wearers' },
   { key: 'voice', label: 'Voice Rewards', subtext: 'Top 10 VC daily award and Vanity VC role (separate roles)' },
   { key: 'guard', label: 'Guard', subtext: 'Baseline protection; owner confirms the baseline separately' },
   { key: 'icon', label: 'Icon Cycler', subtext: 'Cycle saved server icons; add images with /icon add' },
@@ -279,7 +279,7 @@ async function applySetup(client, guild, state) {
       repRole = await ensureRepRole(guild, 'rep');
       lines.push({
         label: 'Rep / Personal Roles', value: `<@&${repRole.id}>`,
-        subtext: 'Personal roles on for tag wearers (,rr create). Shared Rep role ready.',
+        subtext: 'FG roles on for tag wearers (,fg create). Shared Rep role ready.',
       });
     });
   } else {
@@ -297,7 +297,7 @@ async function applySetup(client, guild, state) {
       lines.push({
         label: 'Server Tag', value: 'On',
         subtext: repRole
-          ? 'Tag wearers get the Rep role and can make a personal role.'
+          ? 'Tag wearers get the Rep role and can make an FG role.'
           : 'Tag detection on. Pick a reward role in /config if you want one.',
       });
     });

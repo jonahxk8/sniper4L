@@ -15,19 +15,22 @@ const member = (id, username, displayName, nickname = null, bot = false) => ({
   id, nickname, displayName, user: { id, username, globalName: displayName, bot },
 });
 
-test('bleed embed: alert title, divider, blockquote, limits', () => {
+test('guard-style embed: plain title, fields, no color/author/footer/timestamp', () => {
   const embed = bleedEmbed(null, {
     title: 'Dangerous Role Antinuke',
-    summary: 'A dangerous role was added in your server **/uhh**. **s2drk** gave a role to **s2drk**.',
+    summary: 'A dangerous role was added in your server **/uhh**.',
     alert: true,
     fields: [{ name: 'Actor', value: '**s2drk** (@s2drk)' }],
     footer: '/uhh',
   });
   const json = embed.toJSON();
-  assert.equal(json.title, '⚠️ Dangerous Role Antinuke');
-  assert.ok(json.description.startsWith(DIVIDER));
-  assert.ok(json.description.includes('\n> A dangerous role'));
-  assert.ok(json.description.length <= 4096);
+  assert.equal(json.title, 'Dangerous Role Antinuke');
+  assert.equal(json.description, 'A dangerous role was added in your server **/uhh**.');
+  assert.equal(json.color, undefined);
+  assert.equal(json.author, undefined);
+  assert.equal(json.footer, undefined);
+  assert.equal(json.timestamp, undefined);
+  assert.equal(json.fields.length, 1);
   assert.equal(bleedDescription('x'.repeat(9000)).length, 4096);
   const plain = bleedEmbed(null, { title: 'Top 10 VC', summary: 'ok' }).toJSON();
   assert.equal(plain.title, 'Top 10 VC');
@@ -157,10 +160,11 @@ test('cleanup eligibility never touches untracked/active roles', async () => {
 test('help categories cover the bot and hide admin from members', async () => {
   const { HELP_CATEGORIES } = await import('../src/helpData.js');
   const values = HELP_CATEGORIES.map((c) => c.value);
-  for (const v of ['tag', 'rep', 'voice', 'guard', 'icon']) assert.ok(values.includes(v), v);
+  for (const v of ['tag', 'fg', 'voice', 'guard', 'icon']) assert.ok(values.includes(v), v);
   assert.ok(HELP_CATEGORIES.some((c) => c.adminOnly));
   const all = HELP_CATEGORIES.flatMap((c) => c.commands.map((x) => x.usage)).join(' ');
-  assert.ok(all.includes(',rr'));
+  assert.ok(all.includes(',fg'));
+  assert.ok(!all.includes(',rr'));
   assert.ok(!all.includes('/token'));
 });
 

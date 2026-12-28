@@ -37,9 +37,9 @@ function text(content) {
 // extraRows: ActionRowBuilder[] (role/channel/user selects etc.)
 export function configContainer({
   title, icon = '⚙️', description = null, modules = [], select = null,
-  rows = [], extraRows = [], footer = null, backButton = null, accent = 0x2b2d31,
+  rows = [], extraRows = [], footer = null, backButton = null,
 } = {}) {
-  const container = new ContainerBuilder().setAccentColor(accent);
+  const container = new ContainerBuilder();
   container.addTextDisplayComponents(text(`## ${icon} ${title}`));
   container.addSeparatorComponents(new SeparatorBuilder());
   if (description) container.addTextDisplayComponents(text(description));

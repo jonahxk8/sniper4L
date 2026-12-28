@@ -23,14 +23,17 @@ import { checkManageGuild } from '../permissions.js';
 import { disableVanityRewards, ensureRepRole, reconcileCachedVanityPresences } from '../repRewards.js';
 import { colors, makeEmbed } from '../ui.js';
 import {
-  addGuardAllowlistUser, endPanic, guardSettings, initializeGuard, isGuardDryRun,
+  GUARD_PRESETS, GUARD_SUBTOGGLES, addGuardAllowlistUser, applyGuardPreset,
+  endPanic, guardSettings, initializeGuard, isGuardDryRun,
   isPanicActive, panicLockdown, removeGuardAllowlistUser, setGuardSettings,
+  setGuardSubEnabled,
 } from '../vanityGuard.js';
+import { fgSettings, setFgSettings, validTimezone } from '../fgActivity.js';
 
 const OWNER_ID = process.env.OWNER_ID;
 export const CATEGORIES = Object.freeze([
   { value: 'tag', label: 'Server Tag', description: 'Tag detection, reward role, logs' },
-  { value: 'rep', label: 'Rep / Personal Roles', description: 'Personal roles for tag wearers, sharing' },
+  { value: 'rep', label: 'FG Roles', description: 'FG roles for tag wearers, leaderboard, board, VCs' },
   { value: 'voice', label: 'Voice Rewards', description: 'Top 10 VC and Vanity VC (separate roles)' },
   { value: 'guard', label: 'Guard', description: 'Audit-log protection and allowlist' },
   { value: 'icon', label: 'Icon Cycler', description: 'Cycle server icon images/GIFs' },
@@ -39,7 +42,7 @@ export const CATEGORIES = Object.freeze([
 
 export const data = new SlashCommandBuilder()
   .setName('config')
-  .setDescription('Open the config panel (Tag, Rep, Voice, Guard, Icon)');
+  .setDescription('Open the config panel (Tag, FG Roles, Voice, Guard, Icon)');
 
 const cid = (guildId, userId, category, action) => `cfg:${guildId}:${userId}:${category}:${action}`;
 const btn = (guildId, userId, category, action, label, style = ButtonStyle.Secondary) =>
@@ -74,7 +77,7 @@ function homeView(client, guild, userId) {
     description: 'Pick a category. Defaults handle the rest — setup is one panel per feature.',
     modules: [
       { name: 'Server Tag', on: Boolean(tag?.enabled) },
-      { name: 'Personal Rep Roles', on: Boolean(personal.enabled) },
+      { name: 'FG Roles', on: Boolean(personal.enabled), subtext: 'Tag wearers make one with ,fg create' },
       { name: 'Voice Rewards', on: Boolean(rep?.top10_daily_enabled || rep?.top10_weekly_enabled || rep?.vanity_vc_enabled), subtext: 'Top 10 VC and Vanity VC are separate roles' },
       { name: 'Guard', on: Boolean(guard?.enabled), subtext: isGuardDryRun(guild.id) ? 'Dry run on' : null },
       { name: 'Icon Cycler', on: Boolean(icon.enabled), subtext: `${listIconImages(guild.id).length} icons saved` },
@@ -93,7 +96,7 @@ function tagView(client, guild, userId) {
   const config = getTagConfig(guild.id) ?? upsertTagConfig(guild.id, {});
   return configContainer({
     title: 'Server Tag', icon: '🏷️',
-    description: 'Tag wearers get the reward role and can make a personal role with ,rr create.',
+    description: 'Tag wearers get the reward role and can make an FG role with ,fg create.',
     modules: [
       { name: 'Tag Detection', on: Boolean(config.enabled), subtext: `Tag: ${config.observed_tag ?? 'Unknown'} · Badge: ${badgeName(config.observed_badge_type)}` },
       { name: 'Remove Role on Drop', on: Boolean(config.remove_on_drop) },
@@ -129,35 +132,44 @@ function repView(client, guild, userId) {
   const personal = personalConfig(guild.id);
   const rep = getRepConfig(guild.id);
   const streaks = getGuildSetting(guild.id, 'streaks', {}) ?? {};
+  const fg = fgSettings(guild.id);
   return configContainer({
-    title: 'Rep / Personal Roles', icon: '🎭',
-    description: 'Tag wearers make their own role with ,rr create, customize it, and share it with ,rr share.',
+    title: 'FG Roles', icon: '🎭',
+    description: 'Tag wearers make their own FG role with ,fg create, customize it, and share it with ,fg share. Activity counts everything human — spam and AFK voice included; only bots and duplicate events are excluded.',
     modules: [
-      { name: 'Personal Roles', on: Boolean(personal.enabled), subtext: `Max shares: ${personal.max_shares} per role` },
+      { name: 'FG Roles', on: Boolean(personal.enabled), subtext: `Max holders: ${personal.max_shares} per role` },
       { name: 'Shared Rep Role', on: Boolean(rep?.rep_role_enabled), subtext: roleMention(guild, rep?.rep_role_id) },
       { name: 'Hoist Allowed', on: Boolean(personal.allow_hoist) },
       { name: 'Mentionable Allowed', on: Boolean(personal.allow_mentionable), subtext: 'Off by default (anti-abuse)' },
       { name: 'Icons Allowed', on: Boolean(personal.allow_icon) },
+      { name: 'FG Leaderboard', on: fg.leaderboardEnabled, subtext: `Timezone: ${fg.timezone}` },
+      { name: 'VC Perms Qualify', on: fg.vcPermQualifies, subtext: 'Earned Top 10 VC / Vanity VC also unlocks FG roles' },
+      { name: 'Leaderboard Board', on: fg.board.enabled, subtext: fg.board.enabled ? `<#${fg.board.channelId}> · ${fg.board.timeframe}d page` : 'Post with /fg board setup' },
+      { name: 'FG Voice Channels', on: fg.vc.enabled, subtext: fg.vc.enabled ? 'Top 7 crews, weekly rotation' : 'Enable with /fg vc setup' },
       { name: 'Rep Tiers', on: streaks.tiersEnabled !== false, subtext: 'Bronze / Silver 7d / Gold 30d / Diamond 90d' },
       { name: 'Milestone Roles', on: streaks.milestonesEnabled !== false, subtext: '7 / 30 / 90 days wearing the tag' },
-      { name: 'Welcome-Back DM', on: streaks.welcomeDmEnabled !== false, subtext: 'One DM when the tag drops; role expires in 3 hours' },
+      { name: 'Welcome-Back DM', on: streaks.welcomeDmEnabled !== false, subtext: 'One DM when the tag drops; FG role expires in 3 hours' },
     ],
     select: { customId: cid(guild.id, userId, 'rep', 'module'), placeholder: 'Edit a module', options: [
-      { label: 'Personal Roles', value: 'toggle-enabled' },
+      { label: 'FG Roles', value: 'toggle-enabled' },
       { label: 'Hoist Allowed', value: 'toggle-hoist' },
       { label: 'Mentionable Allowed', value: 'toggle-mentionable' },
       { label: 'Icons Allowed', value: 'toggle-icon' },
+      { label: 'FG Leaderboard', value: 'toggle-leaderboard' },
+      { label: 'VC Perms Qualify', value: 'toggle-vc-perm' },
+      { label: 'Leaderboard Timezone', value: 'timezone' },
       { label: 'Rep Tiers', value: 'toggle-tiers' },
       { label: 'Milestone Roles', value: 'toggle-milestones' },
       { label: 'Welcome-Back DM', value: 'toggle-welcome' },
-      { label: 'Max Shares', value: 'max-shares' },
+      { label: 'Max Holders', value: 'max-shares' },
     ] },
     extraRows: [new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
       .setCustomId(cid(guild.id, userId, 'rep', 'anchor'))
-      .setPlaceholder('Personal roles sit just below this role').setMinValues(0).setMaxValues(1))],
+      .setPlaceholder('FG base role — FG roles sit just below it').setMinValues(0).setMaxValues(1))],
     rows: [
-      row(`Anchor Role: ${personal.anchor_role_id ? `<@&${personal.anchor_role_id}>` : 'Below bot role'}`, 'Personal roles never outrank staff', toggleButton(cid(guild.id, userId, 'rep', 'toggle-enabled'), Boolean(personal.enabled))),
-      row(`Max Shares: ${personal.max_shares}`, 'Holders per shared role (tier limits also apply)', editButton(cid(guild.id, userId, 'rep', 'max-shares'), '✎ Edit')),
+      row(`FG Base Role: ${personal.anchor_role_id ? `<@&${personal.anchor_role_id}>` : 'Below bot role'}`, 'FG roles sit just under the base role and never outrank staff', toggleButton(cid(guild.id, userId, 'rep', 'toggle-enabled'), Boolean(personal.enabled))),
+      row(`Max Holders: ${personal.max_shares}`, 'Holders per shared FG role (tier limits also apply)', editButton(cid(guild.id, userId, 'rep', 'max-shares'), '✎ Edit')),
+      row(`Leaderboard Timezone: ${fg.timezone}`, 'Day boundaries for 1d/7d/14d/30d pages', editButton(cid(guild.id, userId, 'rep', 'timezone'), '✎ Edit')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'rep'),
   });
@@ -205,11 +217,23 @@ function guardView(client, guild, userId) {
     modules: [
       { name: 'Guard', on: Boolean(guard?.enabled), subtext: `${guard?.channel_snapshot?.channels?.length ?? 0} channels, ${guard?.snapshot?.roles?.length ?? 0} roles in baseline` },
       ...GUARD_MODULES.map((m) => ({ name: m.label, on: guardModuleOn(guild.id, m.value) })),
+      { name: 'Preset', on: true, subtext: `Current: ${settings.preset[0].toUpperCase()}${settings.preset.slice(1)}` },
+      { name: 'Exemptions', on: true, subtext: `${settings.ignoredChannels.length} channels, ${settings.ignoredCategories.length} categories, ${settings.ignoredRoles.length} roles ignored · ${settings.trustedRoles.length} trusted roles` },
+      { name: 'Log Unguarded Actions', on: settings.logUnguarded, subtext: 'Quiet DB-only log entries for unguarded actions' },
       { name: 'Dry Run', on: isGuardDryRun(guild.id), subtext: 'Logs what would be reverted, changes nothing' },
       { name: 'Panic Lockdown', on: isPanicActive(guild.id), subtext: 'Allowlist/trusted bots suspended; baseline restored' },
     ],
     select: { customId: cid(guild.id, userId, 'guard', 'module'), placeholder: 'Edit a module', options: [
+      { label: 'Preset: Light', value: 'preset-light' },
+      { label: 'Preset: Standard', value: 'preset-standard' },
+      { label: 'Preset: Strict', value: 'preset-strict' },
       ...GUARD_MODULES.map((m) => ({ label: m.label, value: `module-${m.value}` })),
+      ...Object.keys(GUARD_SUBTOGGLES).map((mod) => ({
+        label: `${GUARD_MODULES.find((m) => m.value === mod)?.label ?? mod} details`,
+        value: `subview-${mod}`,
+      })),
+      { label: 'Exemptions / Trusted Roles', value: 'exemptions' },
+      { label: 'Log Unguarded Actions', value: 'toggle-log-unguarded' },
       { label: 'Dry Run', value: 'toggle-dry' },
     ] },
     extraRows: [
@@ -224,6 +248,12 @@ function guardView(client, guild, userId) {
       row(`Whitelist: ${settings.trustedBots?.length ?? 0} bots, ${guard?.allowlist?.length ?? 0} members`,
         `Members: ${allowNames}\nBots: ${trustedNames}`,
         editButton(cid(guild.id, userId, 'guard', 'trusted-add'), '✎ Add bot')),
+      row(`Preset: ${settings.preset[0].toUpperCase()}${settings.preset.slice(1)}`,
+        'Light: name/vanity/dangerous + deletes · Standard: most things · Strict: everything',
+        editButton(cid(guild.id, userId, 'guard', 'preset-standard'), 'Standard')),
+      row(`Exemptions: ${settings.ignoredChannels.length + settings.ignoredCategories.length + settings.ignoredRoles.length} ignored, ${settings.trustedRoles.length} trusted roles`,
+        'Ignored channels/categories/roles are not guarded; trusted roles count as allowlisted',
+        viewButton(cid(guild.id, userId, 'guard', 'exemptions'), 'View')),
       row('Baseline', guard?.enabled ? 'Refresh to accept current settings as the new baseline' : 'Save current settings and enable the guard',
         editButton(cid(guild.id, userId, 'guard', 'setup'), guard?.enabled ? 'Refresh' : 'Set up')),
       row('Panic Lockdown', isPanicActive(guild.id) ? 'Active — tap to end' : 'Restore baseline now and suspend allowlist/trusted bots for 60 minutes',
@@ -237,6 +267,72 @@ function guardView(client, guild, userId) {
           .setLabel('Disable').setStyle(ButtonStyle.Danger)),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'guard'),
+  });
+}
+
+function guardSubView(client, guild, userId, mod) {
+  const settings = guardSettings(guild.id);
+  const label = GUARD_MODULES.find((m) => m.value === mod)?.label ?? mod;
+  const subs = GUARD_SUBTOGGLES[mod] ?? [];
+  return configContainer({
+    title: `Antinuke — ${label}`, icon: '🛡️',
+    description: `Choose exactly which ${label.toLowerCase()} actions are guarded. Unguarded actions are never reverted and never DM anyone.`,
+    modules: [
+      { name: label, on: settings.modules[mod] !== false },
+      ...subs.map((sub) => ({ name: sub.label, on: settings.sub[mod]?.[sub.value] !== false })),
+    ],
+    select: { customId: cid(guild.id, userId, `guard-${mod}`, 'module'), placeholder: 'Edit a module',
+      options: subs.map((sub) => ({ label: sub.label, value: `sub-${sub.value}` })) },
+    rows: subs.map((sub) => row(sub.label,
+      settings.sub[mod]?.[sub.value] !== false ? 'Guarded' : 'Not guarded',
+      toggleButton(cid(guild.id, userId, `guard-${mod}`, `sub-${sub.value}`),
+        settings.sub[mod]?.[sub.value] !== false))),
+    footer: guild.name,
+    backButton: editButton(cid(guild.id, userId, `guard-${mod}`, 'back-guard'), 'Back'),
+  });
+}
+
+function guardExemptView(client, guild, userId) {
+  const settings = guardSettings(guild.id);
+  const channelNames = (ids) => ids.length
+    ? ids.map((id) => guild.channels.cache.has(id) ? `<#${id}>` : `\`${id}\``).join(' ') : 'None';
+  const roleNames = (ids) => ids.length
+    ? ids.map((id) => guild.roles.cache.has(id) ? `<@&${id}>` : `\`${id}\``).join(' ') : 'None';
+  const picker = (action, placeholder, Builder, types = null) => {
+    const menu = new Builder().setCustomId(cid(guild.id, userId, 'guard-exempt', action))
+      .setPlaceholder(placeholder).setMinValues(0).setMaxValues(25);
+    if (types) menu.addChannelTypes(...types);
+    return new ActionRowBuilder().addComponents(menu);
+  };
+  return configContainer({
+    title: 'Antinuke — Exemptions', icon: '🛡️',
+    description: 'Ignored channels, categories, and roles are not guarded (e.g. ignore your ticket category so ticket channels are never reverted). Anyone with a trusted role counts as allowlisted. Pickers replace the whole list.',
+    modules: [
+      { name: 'Ignored Channels', on: settings.ignoredChannels.length > 0, subtext: `${settings.ignoredChannels.length} ignored` },
+      { name: 'Ignored Categories', on: settings.ignoredCategories.length > 0, subtext: `${settings.ignoredCategories.length} ignored` },
+      { name: 'Ignored Roles', on: settings.ignoredRoles.length > 0, subtext: `${settings.ignoredRoles.length} ignored` },
+      { name: 'Trusted Roles', on: settings.trustedRoles.length > 0, subtext: `${settings.trustedRoles.length} trusted` },
+    ],
+    extraRows: [
+      picker('ignored-channels', 'Pick ignored channels', ChannelSelectMenuBuilder,
+        [ChannelType.GuildText, ChannelType.GuildVoice, ChannelType.GuildAnnouncement, ChannelType.GuildForum]),
+      picker('ignored-categories', 'Pick ignored categories (e.g. tickets)', ChannelSelectMenuBuilder,
+        [ChannelType.GuildCategory]),
+      picker('ignored-roles', 'Pick ignored roles', RoleSelectMenuBuilder),
+      picker('trusted-roles', 'Pick trusted roles', RoleSelectMenuBuilder),
+    ],
+    rows: [
+      row(`Ignored Channels: ${settings.ignoredChannels.length}`, channelNames(settings.ignoredChannels),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+      row(`Ignored Categories: ${settings.ignoredCategories.length}`, channelNames(settings.ignoredCategories),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+      row(`Ignored Roles: ${settings.ignoredRoles.length}`, roleNames(settings.ignoredRoles),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+      row(`Trusted Roles: ${settings.trustedRoles.length}`, roleNames(settings.trustedRoles),
+        viewButton(cid(guild.id, userId, 'guard-exempt', 'view'), 'View')),
+    ],
+    footer: guild.name,
+    backButton: editButton(cid(guild.id, userId, 'guard-exempt', 'back-guard'), 'Back'),
   });
 }
 
@@ -286,6 +382,10 @@ function logsView(client, guild, userId) {
 const VIEWS = { home: homeView, tag: tagView, rep: repView, voice: voiceView, guard: guardView, icon: iconView, logs: logsView };
 
 export function configView(category, client, guild, userId) {
+  if (category === 'guard-exempt') return guardExemptView(client, guild, userId);
+  if (category.startsWith('guard-') && GUARD_SUBTOGGLES[category.slice(6)]) {
+    return guardSubView(client, guild, userId, category.slice(6));
+  }
   return (VIEWS[category] ?? homeView)(client, guild, userId);
 }
 
@@ -366,6 +466,7 @@ export async function handleConfigComponent(interaction, client) {
   }
 
   if (action === 'back') return show('home');
+  if (action === 'back-guard') return show('guard');
   if (category === 'home' && action === 'category') return show(interaction.values[0]);
   if (category === 'home' && action === 'doctor') {
     await interaction.deferReply({ ephemeral: true });
@@ -418,9 +519,17 @@ export async function handleConfigComponent(interaction, client) {
       const streaks = getGuildSetting(guild.id, 'streaks', {}) ?? {};
       setGuildSetting(guild.id, 'streaks', { ...streaks, [key]: streaks[key] === false });
     }
-    else if (action === 'max-shares') {
-      return interaction.showModal(modal(guild.id, userId, 'rep', 'max-shares', 'Max shares', [
-        { id: 'max', label: 'Max holders per shared role (0-100)', max: 3, value: String(config.max_shares) },
+    else if (action === 'toggle-leaderboard') {
+      setFgSettings(guild.id, { leaderboardEnabled: !fgSettings(guild.id).leaderboardEnabled });
+    } else if (action === 'toggle-vc-perm') {
+      setFgSettings(guild.id, { vcPermQualifies: !fgSettings(guild.id).vcPermQualifies });
+    } else if (action === 'timezone') {
+      return interaction.showModal(modal(guild.id, userId, 'rep', 'timezone', 'Leaderboard timezone', [
+        { id: 'timezone', label: 'IANA timezone (e.g. America/Los_Angeles)', max: 64, value: fgSettings(guild.id).timezone },
+      ]));
+    } else if (action === 'max-shares') {
+      return interaction.showModal(modal(guild.id, userId, 'rep', 'max-shares', 'Max holders', [
+        { id: 'max', label: 'Max holders per FG role (0-100)', max: 3, value: String(config.max_shares) },
       ]));
     } else return;
     return show('rep');
@@ -481,6 +590,14 @@ export async function handleConfigComponent(interaction, client) {
       const mod = action.slice(7);
       const settings = guardSettings(guild.id);
       setGuardSettings(guild.id, { modules: { ...(settings.modules ?? {}), [mod]: settings.modules?.[mod] === false } });
+    } else if (action.startsWith('preset-')) {
+      applyGuardPreset(guild.id, action.slice(7));
+    } else if (action.startsWith('subview-')) {
+      return show(`guard-${action.slice(8)}`);
+    } else if (action === 'exemptions') {
+      return show('guard-exempt');
+    } else if (action === 'toggle-log-unguarded') {
+      setGuardSettings(guild.id, { logUnguarded: !guardSettings(guild.id).logUnguarded });
     } else if (action === 'modlog') {
       return show('logs');
     } else if (action === 'toggle-dry') {
@@ -496,6 +613,31 @@ export async function handleConfigComponent(interaction, client) {
       ]));
     } else return;
     return show('guard');
+  }
+
+  if (category.startsWith('guard-') && category !== 'guard-exempt') {
+    await assertGuardAdmin(interaction);
+    const mod = category.slice(6);
+    if (action.startsWith('sub-')) {
+      const sub = action.slice(4);
+      const current = guardSettings(guild.id).sub[mod]?.[sub] !== false;
+      setGuardSubEnabled(guild.id, mod, sub, !current);
+    } else return;
+    return show(category);
+  }
+
+  if (category === 'guard-exempt') {
+    await assertGuardAdmin(interaction);
+    const key = {
+      'ignored-channels': 'ignoredChannels',
+      'ignored-categories': 'ignoredCategories',
+      'ignored-roles': 'ignoredRoles',
+      'trusted-roles': 'trustedRoles',
+    }[action];
+    if (action === 'view') return show('guard-exempt');
+    if (!key) return;
+    setGuardSettings(guild.id, { [key]: interaction.values ?? [] });
+    return show('guard-exempt');
   }
 
   if (category === 'icon') {
@@ -549,6 +691,12 @@ export async function handleConfigModal(interaction, client) {
     const max = Number(value('max'));
     if (!Number.isInteger(max) || max < 0 || max > 100) throw new BotError('BAD_INPUT', 'Max shares must be a whole number from 0 to 100.');
     upsertPersonalRoleConfig(guild.id, { max_shares: max });
+  } else if (category === 'rep' && action === 'timezone') {
+    const timezone = value('timezone');
+    if (!validTimezone(timezone)) {
+      throw new BotError('BAD_INPUT', 'Use an IANA timezone like America/Los_Angeles or Europe/London.');
+    }
+    setFgSettings(guild.id, { timezone });
   } else if (category === 'voice' && action === 'vanity-code') {
     const code = value('code').replace(/^\/+/, '').toLowerCase();
     if (!/^[a-z0-9_-]{2,32}$/.test(code)) throw new BotError('BAD_INPUT', 'Use a vanity code of 2-32 letters, digits, hyphens, or underscores.');

@@ -1,8 +1,8 @@
 import { PermissionFlagsBits } from 'discord.js';
 import {
   db, deleteMilestoneGrant, getGuildSetting, getPersonalRole, getPersonalRoleConfig,
-  getTagMember, listMilestoneGrants, listTagMembers, setGuildSetting,
-  setMilestoneGrant, getMilestoneGrant,
+  getTagMember, insertTagEvent, listMilestoneGrants, listTagEvents, listTagMembers,
+  setGuildSetting, setMilestoneGrant, getMilestoneGrant,
 } from './database.js';
 import { personLabel } from './bleed.js';
 import { logEvent, sendBleedDm } from './logs.js';
@@ -110,6 +110,10 @@ function ensureTagRow(guildId, userId, now) {
 // only re-arm the welcome-back DM guard for the next drop.
 export function recordAdoption(guildId, userId, now = Date.now()) {
   ensureTagRow(guildId, userId, now);
+  insertTagEvent({
+    guildId, userId, event: 'adopted', at: now,
+    dedupeKey: `adopt:${guildId}:${userId}:${now}`,
+  });
   db.prepare('UPDATE guild_tag_member SET welcome_dm_drop_at = NULL WHERE guild_id = ? AND user_id = ?')
     .run(guildId, userId);
   return getTagMember(guildId, userId);
@@ -124,6 +128,13 @@ export function recordDrop(guildId, userId, now = Date.now()) {
   const alreadyRecorded = row?.wearing_since && row?.last_drop_at
     && row.last_drop_at >= row.wearing_since;
   const session = alreadyRecorded ? 0 : sessionMs(row, now);
+  if (!alreadyRecorded) {
+    insertTagEvent({
+      guildId, userId, event: 'dropped', at: now,
+      dedupeKey: `drop:${guildId}:${userId}:${row?.wearing_since ?? now}`,
+      details: { sessionMs: session },
+    });
+  }
   db.prepare(`UPDATE guild_tag_member
     SET total_wearing_ms = COALESCE(total_wearing_ms, 0) + ?, last_drop_at = ?
     WHERE guild_id = ? AND user_id = ?`).run(session, now, guildId, userId);
@@ -157,6 +168,17 @@ export function leaderboard(guildId, { now = Date.now(), limit = 10, includeDrop
 // "weekly" is the overlap of the current streak with the last 7 days
 // (min(streak, 7d)), tie-broken by total days. Dropped members are excluded
 // because their finished session length inside the window is not stored.
+// Days worn within the last `days` days (current wearers), for the
+// paged tag leaderboard (1d/7d/14d/30d).
+export function windowTop(guildId, days, { now = Date.now(), limit = 10 } = {}) {
+  return leaderboard(guildId, { now, limit: 1000 })
+    .map((row) => ({ ...row, windowDays: Math.min(row.streakDays, days) }))
+    .filter((row) => row.windowDays > 0)
+    .sort((a, b) => b.windowDays - a.windowDays
+      || b.streakDays - a.streakDays || b.totalDays - a.totalDays)
+    .slice(0, limit);
+}
+
 export function weeklyTop(guildId, { now = Date.now(), limit = 10 } = {}) {
   return listTagMembers(guildId)
     .filter((row) => row.wearing_state === 'wearing' && row.wearing_since)
@@ -353,7 +375,7 @@ export async function sendWelcomeBackDm(client, guild, member, { tag = null, now
     }).trim()
     : '';
   const summary = custom
-    || `${personLabel(member)} dropped the **${guild.name}** tag. Your personal rep role and Rep role expire in **3 hours** — re-add the ${tag ? `**${tag}** ` : ''}tag to keep them.`;
+    || `${personLabel(member)} dropped the **${guild.name}** tag. Your FG role and Rep role expire in **3 hours** — re-add the ${tag ? `**${tag}** ` : ''}tag to keep them.`;
   return sendBleedDm(client, member.user ?? member, guild, {
     title: 'Your rep role is expiring',
     alert: true,
@@ -364,4 +386,67 @@ export async function sendWelcomeBackDm(client, guild, member, { tag = null, now
       ...(tag ? [{ name: 'Tag', value: tag, inline: true }] : []),
     ],
   });
+}
+
+
+// Append-only tag event log: backfill from existing state without
+// resetting anyone (idempotent dedupe keys), and recompute streak /
+// total from events for audit + doctor drift checks. Unknown/null
+// observations never write events, so they never break a streak.
+export function backfillTagEvents(guildId) {
+  let written = 0;
+  for (const row of listTagMembers(guildId)) {
+    if (row.wearing_since) {
+      written += insertTagEvent({
+        guildId, userId: row.user_id, event: 'adopted', at: row.wearing_since,
+        dedupeKey: `backfill-adopt:${guildId}:${row.user_id}:${row.wearing_since}`,
+        details: { backfill: true },
+      }) ? 1 : 0;
+    }
+    if (row.total_wearing_ms > 0 && row.last_drop_at) {
+      written += insertTagEvent({
+        guildId, userId: row.user_id, event: 'dropped', at: row.last_drop_at,
+        dedupeKey: `backfill-drop:${guildId}:${row.user_id}:${row.last_drop_at}`,
+        details: { backfill: true, totalWearingMs: row.total_wearing_ms },
+      }) ? 1 : 0;
+    }
+  }
+  return written;
+}
+
+export function recomputeTagState(events, now = Date.now()) {
+  let wearingSince = null;
+  let totalMs = 0;
+  for (const event of [...events].sort((a, b) => a.at - b.at || (a.id ?? 0) - (b.id ?? 0))) {
+    if (event.event === 'adopted' && wearingSince === null) wearingSince = event.at;
+    if (event.event === 'dropped' && wearingSince !== null) {
+      totalMs += Math.max(0, event.at - wearingSince);
+      wearingSince = null;
+    }
+  }
+  const session = wearingSince === null ? 0 : Math.max(0, now - wearingSince);
+  return {
+    wearingSince,
+    streakDays: Math.floor(session / DAY_MS),
+    totalDays: Math.floor((totalMs + session) / DAY_MS),
+    totalMs: totalMs + session,
+  };
+}
+
+export function tagTrackingHealth(guildId, now = Date.now()) {
+  backfillTagEvents(guildId);
+  const drift = [];
+  for (const row of listTagMembers(guildId)) {
+    const events = listTagEvents(guildId, row.user_id);
+    if (!events.length) continue;
+    const recomputed = recomputeTagState(events, now);
+    const storedStreak = streakDays(row, now);
+    // Backfilled totals can legitimately exceed event-derived totals
+    // (pre-log history); only flag streak/session mismatches.
+    if (row.wearing_state === 'wearing' && recomputed.wearingSince
+      && Math.abs(recomputed.wearingSince - (row.wearing_since ?? 0)) > DAY_MS) {
+      drift.push({ userId: row.user_id, storedStreak, recomputedStreak: recomputed.streakDays });
+    }
+  }
+  return { drift, events: listTagEvents(guildId).length };
 }

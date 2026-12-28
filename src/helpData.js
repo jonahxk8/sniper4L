@@ -1,39 +1,41 @@
 // Help catalogue for /help. Pure data (no Discord imports) so it can be
 // unit-tested and reused. `adminOnly` categories are hidden from members
 // without Manage Server. Keep usages in step with src/commands/*.js and
-// the ,rr prefix commands in src/prefixCommands.js.
+// the ,fg prefix commands in src/prefixCommands.js.
 export const HELP_CATEGORIES = Object.freeze([
   {
     value: 'tag',
     label: 'Server Tag',
     adminOnly: false,
-    description: 'Wear this server\'s tag to unlock rep roles.',
+    description: 'Wear this server\'s tag to unlock FG roles.',
     commands: [
       { usage: '/tag status [member]', description: 'Check whether you (or a member) are wearing the server tag.' },
-      { usage: '/tag leaderboard', description: 'See who has worn the server tag the longest.' },
+      { usage: '/tag leaderboard', description: 'Rep leaderboard with 1d/7d/14d/30d pages.' },
       { usage: '/tag config', description: 'Admin: tag system, reward role, log channel, adoption message.' },
       { usage: '/tag sync', description: 'Admin: re-check every member\'s tag state now.' },
     ],
   },
   {
-    value: 'rep',
-    label: 'Rep Roles',
+    value: 'fg',
+    label: 'FG Roles',
     adminOnly: false,
-    description: 'Your own personal role for repping the server tag. Prefix (,) and slash (/) versions both work.',
+    description: 'Wear the server tag, make your own FG role. Prefix (,) and slash (/) versions both work.',
     commands: [
-      { usage: ',rr  ·  /rr view', description: 'View your personal rep role.' },
-      { usage: ',rr create [name]  ·  /rr create', description: 'Create your personal rep role (tag wearers only).' },
-      { usage: ',rr name <name>  ·  /rr name', description: 'Rename your role.' },
-      { usage: ',rr color #RRGGBB  ·  /rr color', description: 'Set your role color, or clear it.' },
-      { usage: ',rr hoist on|off  ·  /rr hoist', description: 'Show your role separately in the member list.' },
-      { usage: ',rr mentionable on|off  ·  /rr mentionable', description: 'Allow other members to mention your role.' },
-      { usage: ',rr icon <emoji|image url|clear>  ·  /rr icon', description: 'Set a role icon (or attach an image to ,rr icon).' },
-      { usage: ',rr share  ·  /rr share', description: 'Post claim buttons so others can claim your role.' },
-      { usage: ',rr unshare [@user]  ·  /rr unshare', description: 'Stop sharing, or remove one holder.' },
-      { usage: ',rr shares  ·  /rr shares', description: 'List who holds your shared role.' },
-      { usage: ',rr reset  ·  /rr reset', description: 'Reset your role to defaults.' },
-      { usage: ',rr delete  ·  /rr delete', description: 'Delete your personal role.' },
-      { usage: '/rr config', description: 'Admin: enable/disable personal roles, anchor role, sharing limits.' },
+      { usage: ',fg  ·  /fg view', description: 'View your FG role.' },
+      { usage: ',fg create [name]  ·  /fg create', description: 'Create your FG role (tag wearers only).' },
+      { usage: ',fg color <hex> [hex]  ·  /fg color', description: 'Recolor: one hex solid, two gradient, or random/holographic/dominant.' },
+      { usage: ',fg rename <name>  ·  /fg rename', description: 'Rename your FG role.' },
+      { usage: ',fg icon <emoji|image url|clear>  ·  /fg icon', description: 'Set a role icon (or attach an image to ,fg icon).' },
+      { usage: ',fg hoist on|off  ·  ,fg mentionable on|off', description: 'Member-list display and mention settings.' },
+      { usage: ',fg share <name>  ·  /fg share', description: 'Offer your FG role; they tap Approve or Decline.' },
+      { usage: ',fg kick <name>  ·  ,fg drop  ·  ,fg members', description: 'Remove a holder, give back a shared role, list holders.' },
+      { usage: ',fg auth add|remove|list <name>', description: 'Authorised sharers (max 5).' },
+      { usage: ',fg remove  ·  ,fg reset', description: 'Delete your FG role (asks first) or reset it.' },
+      { usage: ',fg top [1d|7d|14d|30d]  ·  /fg top', description: 'FG leaderboard by crew (messages + voice).' },
+      { usage: ',fg me [@user]  ·  ,fg main <name>', description: 'Activity card; switch the crew your stats count toward.' },
+      { usage: '/fg base @role  ·  /fg add @role @member', description: 'Admin: base role FG roles sit under; adopt an existing role.' },
+      { usage: '/fg list  ·  /fg cleanup', description: 'Admin: all FG roles + owners; remove owner-left roles.' },
+      { usage: '/fg vc setup|rotate|off  ·  /fg board setup|off|emotes', description: 'Admin: weekly FG voice channels; auto-refreshing leaderboard board.' },
     ],
   },
   {
@@ -57,7 +59,7 @@ export const HELP_CATEGORIES = Object.freeze([
     commands: [
       { usage: '/guard setup', description: 'Owner: save the current server as the guard baseline and enable protection.' },
       { usage: '/guard disable', description: 'Owner: turn automatic restoration off (baseline is kept).' },
-      { usage: '/guard status', description: 'Show protection status and allowlisted users.' },
+      { usage: '/guard status', description: 'Protection status, preset, sub-toggles, exemptions, allowlist.' },
       { usage: '/guard whitelist add|remove|list', description: 'Owner: manage users allowed to edit guarded settings.' },
       { usage: '/guard trusted', description: 'Manage trusted users/bots for guard checks.' },
       { usage: '/guard dry-run', description: 'Preview what the guard would revert, without changing anything.' },
@@ -87,7 +89,7 @@ export const HELP_CATEGORIES = Object.freeze([
     description: 'Setup, panels, health checks, and backups.',
     commands: [
       { usage: '/setup', description: 'Guided setup wizard: log channel plus Tag, Rep, Voice, Guard, Icon toggles.' },
-      { usage: '/config', description: 'Config panels for Tag, Rep/Personal, Voice, Guard, and Icon.' },
+      { usage: '/config', description: 'Config panels for Tag, FG Roles, Voice, Guard, and Icon.' },
       { usage: '/doctor', description: 'Health check: permissions, role hierarchy, audit log, storage, config.' },
       { usage: '/backup create|list|restore|export|import', description: 'Owner: database backups and config export/import.' },
       { usage: '/logs view [category] [page]', description: 'Admin: audit log of everything the bot did/detected.' },
