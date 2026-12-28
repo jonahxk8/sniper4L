@@ -229,7 +229,7 @@ test('VC-qualified owner keeps FG on tag drop; holder drop only affects holder',
     'share retained for restore');
 });
 
-test('vanity drop revokes Vanity VC instantly; offline presence never revokes', async () => {
+test('vanity drop revokes Vanity VC instantly; offline removal is debounced (phase 8)', async () => {
   const guild = fakeGuild('guild-p7-vanity');
   const member = fakeMember(guild, 'u-vanity', 'vanity');
   database.db.prepare(`INSERT INTO guild_tag_member
@@ -246,7 +246,7 @@ test('vanity drop revokes Vanity VC instantly; offline presence never revokes', 
   await repRewards.reconcileVanityPresence(null, presence('online', 'rep /uhh'));
   assert.ok(member.roles.cache.has(vanityRole.id));
   await repRewards.reconcileVanityPresence(null, presence('offline', null));
-  assert.ok(member.roles.cache.has(vanityRole.id), 'offline = unknown, no revoke');
+  assert.ok(member.roles.cache.has(vanityRole.id), 'offline removal waits out the debounce');
   await repRewards.reconcileVanityPresence(null, presence('online', 'hello'));
   assert.ok(!member.roles.cache.has(vanityRole.id), 'confirmed status removal revokes instantly');
   assert.ok(member.dms.some((d) => d.includes('rep roles were removed')));

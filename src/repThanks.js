@@ -9,6 +9,7 @@ import { makeEmbed } from './ui.js';
 import {
   MILESTONE_DAYS, streakDays, streakSettings, tierForMember,
 } from './streaks.js';
+import { reppingSettings } from './repping.js';
 
 // Rep thank-you / perks announcements (phase 5), bleed-boost style:
 // a minimal embed thanking the member by name, one short line, then a
@@ -122,13 +123,15 @@ export function claimThanks(guildId, userId, kind, { now = Date.now(), cooldownH
 export function computeRepPerks({
   tagConfig = null, repConfig = null, personalConfig = null,
   tier = null, streak = 0, milestonesEnabled = true, kind = 'adopted',
+  repPicLink = true, vanityPicLink = true,
 } = {}) {
   const perks = [];
   const roleLine = (id, name, suffix) => (id ? `<@&${id}> ${suffix}` : `**${name}** ${suffix}`);
   if (kind === 'vanity') {
     if (repConfig?.vanity_vc_enabled) {
       perks.push(roleLine(repConfig.vanity_vc_role_id,
-        repConfig.vanity_vc_role_name ?? 'Vanity VC', 'voice perms (mute/deafen)'));
+        repConfig.vanity_vc_role_name ?? 'Vanity VC',
+        vanityPicLink ? 'voice perms (mute/deafen) + pic/link perms' : 'voice perms (mute/deafen)'));
     }
     if (personalConfig?.enabled) {
       perks.push('Counts as repping — FG roles unlocked with `,fg create`');
@@ -136,7 +139,8 @@ export function computeRepPerks({
     return perks;
   }
   if (repConfig?.rep_role_enabled) {
-    perks.push(roleLine(repConfig.rep_role_id, repConfig.rep_role_name ?? 'Rep', 'role'));
+    perks.push(roleLine(repConfig.rep_role_id, repConfig.rep_role_name ?? 'Rep',
+      repPicLink ? 'role with pic/link perms' : 'role'));
   }
   if (tagConfig?.reward_role_id && tagConfig.reward_role_id !== repConfig?.rep_role_id) {
     perks.push(`<@&${tagConfig.reward_role_id}> reward role`);
@@ -182,6 +186,8 @@ export function perksForMember(guildId, userId, { kind = 'adopted', now = Date.n
       streak: streakDays(row, now),
       milestonesEnabled: streakSettings(guildId).milestonesEnabled,
       kind,
+      repPicLink: reppingSettings(guildId).repPicLinkPermsEnabled,
+      vanityPicLink: reppingSettings(guildId).vanityPicLinkPermsEnabled,
     }),
   };
 }

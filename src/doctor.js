@@ -261,17 +261,46 @@ function reppingCheck(input) {
   if (repping.drift?.length) {
     problems.push(`${repping.drift.length} drift item(s): ${repping.drift.slice(0, 3).join('; ')}`);
   }
+  if (repping.vanityOfflineHolders > 0) {
+    problems.push(`${repping.vanityOfflineHolders} offline member(s) still hold Vanity VC (removed after the ${repping.vanityOfflineDebounceSeconds ?? 25}s debounce sweep)`);
+  }
   const detail = `Instant revoke for Rep/reward/milestone/vanity; FG grace ${formatGrace(repping.fgGraceMinutes)} with warning DM ${repping.fgWarningDmEnabled ? 'on' : 'off'}; `
     + `presence intent ${repping.presenceIntent === true ? 'enabled (portal approval cannot be verified from inside)' : repping.presenceIntent === false ? 'missing' : 'unknown'}; `
     + (repping.sweepAgeMs == null
       ? 'fast sweep has not run yet this boot'
       : `fast sweep ran ${Math.max(0, Math.round(repping.sweepAgeMs / 1000))}s ago (${repping.sweepChecked ?? 0} known repper(s) checked)`)
-    + '. Unknown tag/presence data never revokes.';
+    + `; vanity offline removal ${repping.vanityOfflineRemoveEnabled === false ? 'off' : `on (${repping.vanityOfflineDebounceSeconds ?? 25}s debounce, restored on return)`}`
+    + '. Unknown tag data never revokes; going offline never touches tag/FG roles.';
   if (problems.length) {
     return check('Repping system', 'warn', `${detail} Issues: ${problems.join('; ')}.`,
       'Enable Server Members + Presence intents in the Developer Portal, then /tag sync. Drift self-heals on the next sweep.');
   }
   return check('Repping system', 'pass', detail);
+}
+
+function picLinkPermsCheck(input) {
+  const picLink = input.picLinkPerms;
+  if (!picLink) {
+    return check('Pic/link perms', 'warn', 'Pic/link perms were not checked.',
+      'Run /doctor again; manage them in /config > Server Tag and Voice Rewards.');
+  }
+  const roles = picLink.roles ?? [];
+  const enabled = roles.filter((r) => r.enabled);
+  if (!enabled.length) {
+    return check('Pic/link perms', 'pass',
+      'Pic/link perms (Attach Files + Embed Links) are off for both Rep and Vanity VC roles.');
+  }
+  const problems = enabled.filter((r) => r.exists && r.missing?.length);
+  const detail = enabled.map((r) => !r.exists
+    ? `${r.label}: role not created yet (created with pic/link perms)`
+    : r.missing?.length
+      ? `${r.label}: missing ${r.missing.join(' + ')}`
+      : `${r.label}: pic/link perms on`).join('; ') + '.';
+  if (problems.length) {
+    return check('Pic/link perms', 'warn', detail,
+      `Move the bot's highest role above ${problems.map((r) => r.label).join(' and ')} in Server Settings > Roles, make sure the bot has Manage Roles, then /config > Voice Rewards > Create/repair roles.`);
+  }
+  return check('Pic/link perms', 'pass', detail);
 }
 
 function deletedRoleCacheCheck(input) {
@@ -313,6 +342,7 @@ export function evaluateDoctorChecks(input = {}) {
     guardScopeCheck(safe),
     trackingCheck(safe),
     reppingCheck(safe),
+    picLinkPermsCheck(safe),
     deletedRoleCacheCheck(safe),
     messageContentCheck(),
   ];
@@ -525,12 +555,32 @@ export async function runDoctor(client, guild) {
           fgGraceMinutes: drift.fgGraceMinutes,
           fgWarningDmEnabled: reppingSettings(guild.id).fgWarningDmEnabled,
           drift: drift.details,
+          vanityOfflineHolders: drift.vanityOfflineHolders ?? 0,
+          vanityOfflineRemoveEnabled: drift.vanityOfflineRemoveEnabled,
+          vanityOfflineDebounceSeconds: drift.vanityOfflineDebounceSeconds,
           presenceIntent: intents?.has
             ? Boolean(intents.has(GatewayIntentBits.GuildPresences))
             : null,
           sweepAgeMs: sweep ? Date.now() - sweep.at : null,
           sweepChecked: sweep?.checked ?? null,
         };
+      } catch { return null; }
+    })(),
+    picLinkPerms: (() => {
+      try {
+        const settings = reppingSettings(guild.id);
+        const facts = [
+          ['Rep role', rep?.rep_role_id, settings.repPicLinkPermsEnabled],
+          ['Vanity VC role', rep?.vanity_vc_role_id, settings.vanityPicLinkPermsEnabled],
+        ].map(([label, roleId, enabled]) => {
+          const role = roleId ? guild.roles.cache.get(roleId) ?? null : null;
+          const missing = role ? [
+            [PermissionFlagsBits.AttachFiles, 'Attach Files'],
+            [PermissionFlagsBits.EmbedLinks, 'Embed Links'],
+          ].filter(([flag]) => !role.permissions.has(flag)).map(([, name]) => name) : [];
+          return { label, enabled, exists: Boolean(role), missing };
+        });
+        return { roles: facts };
       } catch { return null; }
     })(),
     deletedRoleCache: (() => {

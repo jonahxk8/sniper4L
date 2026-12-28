@@ -21,7 +21,7 @@ import { parsePanelCustomId } from '../panel.js';
 import { personalConfig } from '../personalRoles.js';
 import { checkWhitelisted } from '../permissions.js';
 import { checkGate } from '../capabilities.js';
-import { disableVanityRewards, ensureRepRole, reconcileCachedVanityPresences } from '../repRewards.js';
+import { disableVanityRewards, ensurePicLinkPerms, ensureRepRole, reconcileCachedVanityPresences } from '../repRewards.js';
 import { colors, makeEmbed } from '../ui.js';
 import {
   GUARD_PRESETS, GUARD_SUBTOGGLES, addGuardAllowlistUser, applyGuardPreset,
@@ -114,6 +114,7 @@ function tagView(client, guild, userId) {
       { name: 'FG Grace', on: repping.fgGraceMinutes > 0, subtext: `FG role drops ${formatGrace(repping.fgGraceMinutes)} after repping stops` },
       { name: 'FG Warning DM', on: repping.fgWarningDmEnabled, subtext: 'DM owner/holders when FG grace starts and expires' },
       { name: 'Revoke DM', on: repping.revokeDmEnabled, subtext: 'DM when rep roles are removed' },
+      { name: 'Rep Pic/Link Perms', on: repping.repPicLinkPermsEnabled, subtext: 'Rep role gets Attach Files + Embed Links (pic + link)' },
       { name: 'Deleted Role Cache', on: deletedRoles.enabled, subtext: `Deleted roles kept ${deletedRoles.retentionDays} days; /roles restore brings them back` },
       { name: 'FG Auto-Restore', on: deletedRoles.autoRestoreFg, subtext: 'Re-repping brings a deleted FG role back from cache' },
     ],
@@ -130,6 +131,7 @@ function tagView(client, guild, userId) {
       { label: 'FG Grace Hours', value: 'fg-grace' },
       { label: 'FG Warning DM', value: 'toggle-fg-warning' },
       { label: 'Revoke DM', value: 'toggle-revoke-dm' },
+      { label: 'Rep Pic/Link Perms', value: 'toggle-rep-pic-link' },
       { label: 'Deleted Role Cache', value: 'toggle-deleted-cache' },
       { label: 'Deleted Role Retention', value: 'deleted-retention' },
       { label: 'FG Auto-Restore', value: 'toggle-fg-auto-restore' },
@@ -208,6 +210,7 @@ function repView(client, guild, userId) {
 function voiceView(client, guild, userId) {
   const rep = getRepConfig(guild.id) ?? upsertRepConfig(guild.id, {});
   const thanks = repThanksSettings(guild.id, 'vanity');
+  const repping = reppingSettings(guild.id);
   return configContainer({
     title: 'Voice Rewards', icon: '🎙️',
     description: 'Top 10 VC and Vanity VC are two separate roles with separate permissions.',
@@ -219,6 +222,8 @@ function voiceView(client, guild, userId) {
       { name: 'Vanity Thank-You', on: thanks.enabled, subtext: 'Separate thanks + voice-perm perks for vanity-status reppers' },
       { name: 'Vanity Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the vanity thank-you' },
       { name: 'Vanity Show Perks', on: thanks.showPerks, subtext: 'List vanity perks in the thank-you' },
+      { name: 'Remove Vanity When Offline', on: repping.vanityOfflineRemoveEnabled, subtext: `Offline/invisible = not repping; removed after ${repping.vanityOfflineDebounceSeconds}s, restored on return` },
+      { name: 'Vanity Pic/Link Perms', on: repping.vanityPicLinkPermsEnabled, subtext: 'Vanity VC role gets Attach Files + Embed Links (pic + link)' },
     ],
     select: { customId: cid(guild.id, userId, 'voice', 'module'), placeholder: 'Edit a module', options: [
       { label: 'Daily Top 10', value: 'toggle-daily' },
@@ -233,12 +238,16 @@ function voiceView(client, guild, userId) {
       { label: 'Vanity Show Perks', value: 'toggle-vanity-thanks-perks' },
       { label: 'Vanity Thank-You Cooldown', value: 'vanity-thanks-cooldown' },
       { label: 'Preview Vanity Thank-You', value: 'vanity-thanks-preview' },
+      { label: 'Remove Vanity When Offline', value: 'toggle-vanity-offline' },
+      { label: 'Vanity Offline Debounce', value: 'vanity-offline-debounce' },
+      { label: 'Vanity Pic/Link Perms', value: 'toggle-vanity-pic-link' },
     ] },
     rows: [
       row('Roles', 'Create or repair Top 10 VC, Vanity VC, and Rep roles', editButton(cid(guild.id, userId, 'voice', 'setup'), 'Create/repair')),
       row(`Vanity Code: ${rep.vanity_code ? `/${rep.vanity_code}` : 'Not set'}`, 'Members put this in their Custom Status', editButton(cid(guild.id, userId, 'voice', 'vanity-code'), '✎ Edit')),
       row(`Vanity Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat vanity thank-you per member inside this window (0 = off); tag has its own', editButton(cid(guild.id, userId, 'voice', 'vanity-thanks-cooldown'), '✎ Edit')),
       row('Preview Vanity Thank-You', 'See the exact vanity embed with your live perks', viewButton(cid(guild.id, userId, 'voice', 'vanity-thanks-preview'), 'Preview')),
+      row(`Remove Vanity When Offline: ${repping.vanityOfflineRemoveEnabled ? 'On' : 'Off'} · ${repping.vanityOfflineDebounceSeconds}s debounce`, 'Going offline/invisible removes Vanity VC; coming back online with the vanity in status restores it. Tag/FG roles are never touched by going offline.', editButton(cid(guild.id, userId, 'voice', 'vanity-offline-debounce'), '✎ Edit')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'voice'),
   });
@@ -548,6 +557,10 @@ export async function handleConfigComponent(interaction, client) {
     else if (action === 'toggle-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id, 'tag').showPerks }, 'tag');
     else if (action === 'toggle-fg-warning') setReppingSettings(guild.id, { fgWarningDmEnabled: !reppingSettings(guild.id).fgWarningDmEnabled });
     else if (action === 'toggle-revoke-dm') setReppingSettings(guild.id, { revokeDmEnabled: !reppingSettings(guild.id).revokeDmEnabled });
+    else if (action === 'toggle-rep-pic-link') {
+      setReppingSettings(guild.id, { repPicLinkPermsEnabled: !reppingSettings(guild.id).repPicLinkPermsEnabled });
+      await ensurePicLinkPerms(client, guild).catch(() => []);
+    }
     else if (action === 'toggle-deleted-cache') setDeletedRoleSettings(guild.id, { enabled: !deletedRoleSettings(guild.id).enabled });
     else if (action === 'toggle-fg-auto-restore') setDeletedRoleSettings(guild.id, { autoRestoreFg: !deletedRoleSettings(guild.id).autoRestoreFg });
     else if (action === 'fg-grace') {
@@ -631,6 +644,21 @@ export async function handleConfigComponent(interaction, client) {
     } else if (action === 'vanity-code') {
       return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-code', 'Vanity code', [
         { id: 'code', label: 'Code members put in status as /code', max: 32, value: rep.vanity_code ?? '' },
+      ]));
+    } else if (action === 'toggle-vanity-offline') {
+      const enabling = !reppingSettings(guild.id).vanityOfflineRemoveEnabled;
+      setReppingSettings(guild.id, { vanityOfflineRemoveEnabled: enabling });
+      if (enabling) {
+        await interaction.deferUpdate();
+        await reconcileCachedVanityPresences(client, guild);
+        return interaction.editReply(configView('voice', client, guild, userId));
+      }
+    } else if (action === 'toggle-vanity-pic-link') {
+      setReppingSettings(guild.id, { vanityPicLinkPermsEnabled: !reppingSettings(guild.id).vanityPicLinkPermsEnabled });
+      await ensurePicLinkPerms(client, guild).catch(() => []);
+    } else if (action === 'vanity-offline-debounce') {
+      return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-offline-debounce', 'Vanity offline debounce', [
+        { id: 'seconds', label: 'Seconds offline before Vanity VC drops (0-300)', max: 3, value: String(reppingSettings(guild.id).vanityOfflineDebounceSeconds) },
       ]));
     } else if (action === 'toggle-vanity-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id, 'vanity').enabled }, 'vanity');
     else if (action === 'toggle-vanity-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id, 'vanity').dmEnabled }, 'vanity');
@@ -793,6 +821,12 @@ export async function handleConfigModal(interaction, client) {
       throw new BotError('BAD_INPUT', 'Cooldown must be 0-720 hours (0 turns it off).');
     }
     setRepThanksSettings(guild.id, { cooldownHours: hours }, 'vanity');
+  } else if (category === 'voice' && action === 'vanity-offline-debounce') {
+    const seconds = Number(value('seconds'));
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > 300) {
+      throw new BotError('BAD_INPUT', 'Debounce must be 0-300 seconds.');
+    }
+    setReppingSettings(guild.id, { vanityOfflineDebounceSeconds: seconds });
   } else if (category === 'voice' && action === 'vanity-message') {
     upsertRepConfig(guild.id, { vanity_message: value('message') || null });
   } else if (category === 'tag' && action === 'message') {

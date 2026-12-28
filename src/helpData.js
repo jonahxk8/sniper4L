@@ -71,7 +71,7 @@ const TAG_ENTRIES = [
 ];
 
 const VOICE_ENTRIES = [
-  slashOnly('rep setup', '/rep setup', 'Create/repair the Rep, Vanity VC, and Top 10 VC roles', '/rep setup', 'whitelisted'),
+  slashOnly('rep setup', '/rep setup', 'Create/repair the Rep, Vanity VC, and Top 10 VC roles (Rep/Vanity get pic/link perms)', '/rep setup', 'whitelisted'),
   slashOnly('rep config', '/rep config', 'Toggles: Rep role, Vanity VC, daily/weekly Top 10, abuse guard', '/rep config', 'whitelisted'),
   slashOnly('rep role rep', '/rep role rep', 'Customize the Server Tag Rep role', '/rep role rep', 'whitelisted'),
   slashOnly('rep role vanity-vc', '/rep role vanity-vc', 'Customize the Vanity VC reward role', '/rep role vanity-vc', 'whitelisted'),

@@ -13,7 +13,7 @@ import { badgeName, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTran
 import { sendRepThanks, setThanksState } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { colors, makeEmbed, parseEmbedColor } from './ui.js';
-import { reconcileCachedVanityPresences, reconcileTagRepRole } from './repRewards.js';
+import { ensurePicLinkPerms, reconcileCachedVanityPresences, reconcileTagRepRole } from './repRewards.js';
 import {
   handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
 } from './personalRoles.js';
@@ -360,6 +360,8 @@ export function knownRepperIds(guildId) {
 }
 
 export async function reconcileKnownReppers(client, guild) {
+  // Pic/link perms stay applied even if an admin removes them.
+  await ensurePicLinkPerms(client, guild).catch(() => []);
   const config = getTagConfig(guild.id);
   const repConfig = getRepConfig(guild.id);
   if (!config?.enabled && !repConfig?.vanity_vc_enabled) {

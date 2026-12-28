@@ -15,7 +15,7 @@
 //   but NEVER auto-restored; explicit /roles restore still works.
 // - FG roles deleted by grace-expiry/retention cleanup auto-restore
 //   from cache when the owner re-reps (toggle, default on).
-import { AuditLogEvent } from 'discord.js';
+import { AuditLogEvent, PermissionFlagsBits } from 'discord.js';
 import {
   addPersonalAuth, addPersonalShare, clearPersonalAuth,
   clearPersonalShares, countDeletedRoles, findDeletedRole,
@@ -30,6 +30,7 @@ import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
 import { markBotAction } from './botActions.js';
 import { streakSettings, setStreakSettings } from './streaks.js';
+import { reppingSettings } from './repping.js';
 
 export const DEFAULT_DELETED_ROLE_SETTINGS = Object.freeze({
   enabled: true,
@@ -255,11 +256,19 @@ export async function restoreDeletedRole(guild, query, {
   const position = snap.position != null && botPosition != null
     ? Math.max(1, Math.min(snap.position, botPosition - 1)) : undefined;
   const notes = [];
+  // Restored Rep/Vanity roles keep pic/link perms (snapshot bitfield,
+  // plus the bits if the snapshot predates them and the toggle is on).
+  let restorePermissions = BigInt(snap.permissions || '0');
+  const repping = reppingSettings(guild.id);
+  if ((snap.mappings?.includes('rep') && repping.repPicLinkPermsEnabled)
+    || (snap.mappings?.includes('vanity_vc') && repping.vanityPicLinkPermsEnabled)) {
+    restorePermissions |= PermissionFlagsBits.AttachFiles | PermissionFlagsBits.EmbedLinks;
+  }
   const baseOptions = {
     name: snap.name,
     hoist: Boolean(snap.hoist),
     mentionable: Boolean(snap.mentionable),
-    permissions: BigInt(snap.permissions || '0'),
+    permissions: restorePermissions,
     ...(position ? { position } : {}),
     reason: `Restored deleted role #${entry.id} from cache`,
   };

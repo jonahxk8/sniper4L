@@ -5,9 +5,11 @@
 // FG roles are the exception (Jiah): they keep a 3-hour grace before
 // dropping, with an immediate warning DM to the owner/holders.
 // fgGraceMinutes is configurable (0 = FG drops instantly too).
-// Unknown/null tag or presence data NEVER revokes: only a confirmed
-// removed/other-guild tag state, or a confirmed online presence whose
-// custom status no longer carries the vanity code, counts as a drop.
+// Unknown/null tag data NEVER revokes. For vanity (phase 8): a
+// confirmed online presence whose custom status no longer carries
+// the code is a drop, and so is going offline/invisible (the status
+// is hidden, so they are not repping it) — after a short anti-flap
+// debounce. Offline never touches tag Rep/FG roles.
 import {
   getGuildSetting, getRepConfig, getTagConfig, getTagMember,
   listAllPersonalShares, listMilestoneGrants, listPersonalRoles,
@@ -29,6 +31,12 @@ export const DEFAULT_REPPING_SETTINGS = Object.freeze({
   // How long FG config + share/auth lists are retained after an
   // instant revocation so re-repping restores the role as it was.
   fgRetentionDays: 30,
+  // Phase 8: going offline/invisible removes Vanity VC (debounced).
+  vanityOfflineRemoveEnabled: true,
+  vanityOfflineDebounceSeconds: 25,
+  // Phase 8: Attach Files + Embed Links on the Rep / Vanity VC roles.
+  repPicLinkPermsEnabled: true,
+  vanityPicLinkPermsEnabled: true,
 });
 
 const clampInt = (value, min, max, fallback) => {
@@ -49,6 +57,11 @@ export function reppingSettings(guildId) {
       : legacyDm !== false,
     fgRetentionDays: clampInt(saved.fgRetentionDays, 1, 365,
       DEFAULT_REPPING_SETTINGS.fgRetentionDays),
+    vanityOfflineRemoveEnabled: saved.vanityOfflineRemoveEnabled !== false,
+    vanityOfflineDebounceSeconds: clampInt(saved.vanityOfflineDebounceSeconds, 0, 300,
+      DEFAULT_REPPING_SETTINGS.vanityOfflineDebounceSeconds),
+    repPicLinkPermsEnabled: saved.repPicLinkPermsEnabled !== false,
+    vanityPicLinkPermsEnabled: saved.vanityPicLinkPermsEnabled !== false,
   };
 }
 
@@ -59,6 +72,10 @@ export function setReppingSettings(guildId, patch) {
     fgWarningDmEnabled: Boolean(next.fgWarningDmEnabled),
     revokeDmEnabled: Boolean(next.revokeDmEnabled),
     fgRetentionDays: clampInt(next.fgRetentionDays, 1, 365, 30),
+    vanityOfflineRemoveEnabled: Boolean(next.vanityOfflineRemoveEnabled),
+    vanityOfflineDebounceSeconds: clampInt(next.vanityOfflineDebounceSeconds, 0, 300, 25),
+    repPicLinkPermsEnabled: Boolean(next.repPicLinkPermsEnabled),
+    vanityPicLinkPermsEnabled: Boolean(next.vanityPicLinkPermsEnabled),
   });
 }
 
@@ -110,12 +127,14 @@ export function reppingSweepHealth(guildId) {
 // (custom template support); this covers vanity drops and is the
 // shared wording for instant revocation.
 export async function sendRevokeDm(client, guild, member, {
-  kind = 'tag', tag = null,
+  kind = 'tag', tag = null, reason = null,
 } = {}) {
   const settings = reppingSettings(guild.id);
   if (!settings.revokeDmEnabled || !member) return false;
   const grace = 0; // Rep/vanity roles always revoke instantly
-  const what = kind === 'vanity'
+  const what = kind === 'vanity' && reason === 'offline'
+    ? `You went offline, so you are not repping the **${guild.name}** vanity${tag ? ` (**/${tag}**)` : ''} right now. Come back online with it in your status to get **Vanity VC** back.`
+    : kind === 'vanity'
     ? `You stopped repping the **${guild.name}** vanity${tag ? ` (**/${tag}**)` : ''} in your status.`
     : `You stopped repping the **${guild.name}** tag${tag ? ` (**${tag}**)` : ''}.`;
   const consequence = grace > 0
@@ -200,13 +219,22 @@ export function reppingDrift(guild, now = Date.now()) {
       details.push(`${label(share.user_id)} holds a shared FG role while not repping / without VC perms`);
     }
   }
-  // Vanity VC: only a confirmed online presence without the code counts.
+  // Vanity VC: confirmed online presence without the code, or (phase 8,
+  // toggle on) offline/invisible/no cached presence while holding it.
   const repConfig = getRepConfig(guildId);
+  let vanityOfflineHolders = 0;
   if (repConfig?.vanity_vc_enabled && repConfig.vanity_code) {
     for (const grant of listRepRoleGrants(guildId, 'vanity_vc')) {
       if (!grant.granted_by_bot) continue;
       const presence = guild.presences?.cache?.get(grant.user_id);
-      if (!presence || !['online', 'idle', 'dnd'].includes(presence.status)
+      if (!presence || presence.status === 'offline') {
+        if (settings.vanityOfflineRemoveEnabled) {
+          vanityOfflineHolders++;
+          details.push(`${label(grant.user_id)} holds Vanity VC while offline`);
+        }
+        continue;
+      }
+      if (!['online', 'idle', 'dnd'].includes(presence.status)
         || !Array.isArray(presence.activities)) continue;
       if (!statusHasVanityCode(presence.activities, repConfig.vanity_code)) {
         details.push(`${label(grant.user_id)} holds Vanity VC while their status does not rep the vanity`);
@@ -219,6 +247,9 @@ export function reppingDrift(guild, now = Date.now()) {
     fgGraceMinutes: settings.fgGraceMinutes,
     revokeDmEnabled: settings.revokeDmEnabled,
     fgRetentionDays: settings.fgRetentionDays,
+    vanityOfflineHolders,
+    vanityOfflineRemoveEnabled: settings.vanityOfflineRemoveEnabled,
+    vanityOfflineDebounceSeconds: settings.vanityOfflineDebounceSeconds,
   };
 }
 

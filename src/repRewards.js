@@ -17,12 +17,31 @@ import { sendRepThanks } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
-import { sendRevokeDm } from './repping.js';
+import { reppingSettings, sendRevokeDm } from './repping.js';
 import {
   handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
 } from './personalRoles.js';
 
 const roleLocks = new Map();
+
+// Phase 8: pic + link perms for the Rep (tag) and Vanity VC roles.
+export const PIC_LINK_PERMISSIONS = Object.freeze([
+  PermissionFlagsBits.AttachFiles,
+  PermissionFlagsBits.EmbedLinks,
+]);
+
+export function picLinkPermsEnabled(guildId, roleKind) {
+  const settings = reppingSettings(guildId);
+  return roleKind === 'rep' ? settings.repPicLinkPermsEnabled
+    : roleKind === 'vanity_vc' ? settings.vanityPicLinkPermsEnabled
+      : false;
+}
+
+function rolePermissions(guildId, roleKind, fields) {
+  return picLinkPermsEnabled(guildId, roleKind)
+    ? [...fields.permissions, ...PIC_LINK_PERMISSIONS]
+    : fields.permissions;
+}
 
 const ROLE_FIELDS = Object.freeze({
   vanity_vc: {
@@ -101,14 +120,14 @@ export async function ensureRepRole(guild, roleKind, config = getRepConfig(guild
       color: config?.[fields.color] ?? '#5865F2',
       hoist: Boolean(config?.[fields.hoist]),
       mentionable: Boolean(config?.[fields.mentionable]),
-      permissions: fields.permissions,
+      permissions: rolePermissions(guild.id, roleKind, fields),
       reason: `Set up ${fields.defaultName} reward`,
     });
     upsertRepConfig(guild.id, { [fields.id]: role.id });
   } else {
     const hierarchy = canManageRole(guild, role);
     if (!hierarchy.ok) throw new BotError('ROLE_HIERARCHY', hierarchy.reason);
-    const requiredPermissions = role.permissions.add(...fields.permissions);
+    const requiredPermissions = role.permissions.add(...rolePermissions(guild.id, roleKind, fields));
     const needsRoleEdit = !role.permissions.equals(requiredPermissions)
       || role.name !== (config?.[fields.name] ?? fields.defaultName)
       || role.hexColor.toUpperCase() !== (config?.[fields.color] ?? '#5865F2').toUpperCase()
@@ -127,6 +146,80 @@ export async function ensureRepRole(guild, roleKind, config = getRepConfig(guild
   }
   if (fields.channelPermissions.length) await ensureVoiceChannelPermissions(guild, role, fields.channelPermissions);
   return role;
+}
+
+// Additive only: add Attach Files + Embed Links to the existing Rep /
+// Vanity VC roles when missing; never strip anything admins set.
+// Hierarchy / Manage Roles problems are logged once per signature and
+// returned, never thrown, so boot/sweep cannot crash or loop on them.
+const picLinkFailureLog = new Map();
+export async function ensurePicLinkPerms(client, guild) {
+  const config = getRepConfig(guild.id);
+  const results = [];
+  for (const roleKind of ['rep', 'vanity_vc']) {
+    const fields = ROLE_FIELDS[roleKind];
+    const label = fields.defaultName;
+    if (!picLinkPermsEnabled(guild.id, roleKind)) {
+      results.push({ roleKind, status: 'disabled' });
+      continue;
+    }
+    const roleId = config?.[fields.id];
+    if (!roleId) {
+      results.push({ roleKind, status: 'not-created' });
+      continue;
+    }
+    const role = guild.roles.cache.get(roleId)
+      ?? await guild.roles.fetch(roleId).catch(() => null);
+    if (!role) {
+      results.push({ roleKind, status: 'missing-role' });
+      continue;
+    }
+    const missing = PIC_LINK_PERMISSIONS.filter((flag) => !role.permissions.has(flag));
+    if (!missing.length) {
+      picLinkFailureLog.delete(`${guild.id}:${roleKind}`);
+      results.push({ roleKind, status: 'ok', roleId: role.id });
+      continue;
+    }
+    const hierarchy = canManageRole(guild, role);
+    if (!hierarchy.ok) {
+      const key = `${guild.id}:${roleKind}`;
+      if (picLinkFailureLog.get(key) !== hierarchy.reason) {
+        picLinkFailureLog.set(key, hierarchy.reason);
+        logEvent(client ?? guild.client ?? null, guild, 'roles', {
+          title: 'Pic/link perms could not be added',
+          summary: `**${role.name}** in **${guild.name}** is missing pic/link perms (Attach Files + Embed Links) and the bot cannot add them: ${hierarchy.reason} Fix: move the bot's highest role above **${role.name}** in Server Settings > Roles and make sure the bot has Manage Roles, then run /config > Voice Rewards > Create/repair roles.`,
+          alert: true,
+        });
+      }
+      results.push({ roleKind, status: 'blocked', roleId: role.id, reason: hierarchy.reason });
+      continue;
+    }
+    try {
+      const updated = role.permissions.add(...PIC_LINK_PERMISSIONS);
+      await guild.roles.edit(role.id, {
+        permissions: updated,
+        reason: `Add pic/link perms to ${label} reward role`,
+      });
+      picLinkFailureLog.delete(`${guild.id}:${roleKind}`);
+      logEvent(client ?? guild.client ?? null, guild, 'roles', {
+        title: 'Pic/link perms added',
+        summary: `**${role.name}** in **${guild.name}** now has pic/link perms (Attach Files + Embed Links). Other permissions were left untouched.`,
+      });
+      results.push({ roleKind, status: 'added', roleId: role.id });
+    } catch (error) {
+      const key = `${guild.id}:${roleKind}`;
+      if (picLinkFailureLog.get(key) !== error.message) {
+        picLinkFailureLog.set(key, error.message);
+        logEvent(client ?? guild.client ?? null, guild, 'roles', {
+          title: 'Pic/link perms could not be added',
+          summary: `**${role.name}** in **${guild.name}** is missing pic/link perms (Attach Files + Embed Links) and adding them failed: ${error.message} Fix: move the bot's highest role above **${role.name}** and make sure the bot has Manage Roles.`,
+          alert: true,
+        });
+      }
+      results.push({ roleKind, status: 'failed', roleId: role.id, reason: error.message });
+    }
+  }
+  return results;
 }
 
 async function getRewardRole(guild, roleKind) {
@@ -247,7 +340,9 @@ export async function reconcileTagRepRole(guild, member, transition, { now = Dat
   return { revoked: removed };
 }
 
-export async function reconcileVanityRep(client, guild, member, matchesVanity) {
+export async function reconcileVanityRep(client, guild, member, matchesVanity, {
+  reason = null, fgEffects = true,
+} = {}) {
   const config = getRepConfig(guild.id);
   if (!config) return;
   if (!config.vanity_vc_enabled || !config.vanity_code || !matchesVanity) {
@@ -260,19 +355,23 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity) {
           title: 'Vanity VC revoked',
           summary: disabled
             ? `${personLabel(member)} lost **Vanity VC** in **${guild.name}** because vanity rewards were turned off.`
-            : `${personLabel(member)} stopped repping the **${guild.name}** vanity in their status, so **Vanity VC** was removed instantly. Repping it again restores it.`,
+            : reason === 'offline'
+              ? `${personLabel(member)} went offline, so **Vanity VC** was removed in **${guild.name}** (offline = not repping the vanity). Coming back online with the vanity in their status restores it.`
+              : `${personLabel(member)} stopped repping the **${guild.name}** vanity in their status, so **Vanity VC** was removed instantly. Repping it again restores it.`,
         });
         // Losing the vanity may end their FG qualification (if they are
         // not repping the tag either): revoke FG access the same way.
         // Unknown tag state never revokes (handled inside).
-        await handleFgQualificationLoss(guild, member, {
+        // Offline removal never touches FG (tag/FG are account-level);
+        // only a confirmed status removal can end FG qualification.
+        if (fgEffects) await handleFgQualificationLoss(guild, member, {
           reason: 'stopped repping the vanity',
         }).catch((error) => {
           console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'vanity-loss', outcome: 'failed', error: error.message });
         });
         if (!disabled) {
           await sendRevokeDm(client, guild, member,
-            { kind: 'vanity', tag: config.vanity_code }).catch(() => false);
+            { kind: 'vanity', tag: config.vanity_code, reason }).catch(() => false);
         }
       }
     }
@@ -300,11 +399,78 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity) {
   });
 }
 
-export async function reconcileVanityPresence(client, presence) {
-  if (!presence?.guild || !presence.member || presence.member.user.bot
-    || !Array.isArray(presence.activities) || !['online', 'idle', 'dnd'].includes(presence.status)) return;
+// Phase 8 offline debounce: going offline/invisible schedules Vanity
+// VC removal after a short delay; coming back online (any status)
+// cancels it, so a brief disconnect/reconnect churns nothing.
+const vanityOfflineTimers = new Map();
+export function pendingVanityOfflineRemovals() {
+  return vanityOfflineTimers.size;
+}
+export function cancelVanityOfflineRemoval(guildId, userId, {
+  clearTimeoutFn = clearTimeout,
+} = {}) {
+  const key = `${guildId}:${userId}`;
+  const pending = vanityOfflineTimers.get(key);
+  if (!pending) return false;
+  clearTimeoutFn(pending.timer);
+  vanityOfflineTimers.delete(key);
+  return true;
+}
+
+export function scheduleVanityOfflineRemoval(client, guild, member, {
+  now = Date.now(), setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+  debounceMs = null,
+} = {}) {
+  const settings = reppingSettings(guild.id);
+  if (!settings.vanityOfflineRemoveEnabled) return { scheduled: false, reason: 'disabled' };
+  const config = getRepConfig(guild.id);
+  if (!config?.vanity_vc_enabled || !config.vanity_code) {
+    return { scheduled: false, reason: 'vanity-disabled' };
+  }
+  if (!getRepRoleGrant(guild.id, member.id, 'vanity_vc')?.granted_by_bot) {
+    return { scheduled: false, reason: 'no-grant' };
+  }
+  const key = `${guild.id}:${member.id}`;
+  if (vanityOfflineTimers.has(key)) return { scheduled: true, already: true };
+  const delay = debounceMs ?? settings.vanityOfflineDebounceSeconds * 1000;
+  if (delay <= 0) {
+    return reconcileVanityRep(client, guild, member, false,
+      { reason: 'offline', fgEffects: false })
+      .then(() => ({ scheduled: false, removed: true }));
+  }
+  const timer = setTimeoutFn(async () => {
+    vanityOfflineTimers.delete(key);
+    try {
+      // Re-check at fire time: still offline/invisible (or no cached
+      // presence) and still holding a bot grant? Then remove.
+      const presence = guild.presences?.cache?.get(member.id);
+      if (presence && ['online', 'idle', 'dnd'].includes(presence.status)) return;
+      const fresh = guild.members.cache.get(member.id) ?? member;
+      await reconcileVanityRep(client, guild, fresh, false,
+        { reason: 'offline', fgEffects: false });
+    } catch (error) {
+      console.error('[vanity-reward]', {
+        guildId: guild.id, userId: member.id, action: 'offline-remove',
+        outcome: 'failed', error: error.message,
+      });
+    }
+  }, delay);
+  timer?.unref?.();
+  vanityOfflineTimers.set(key, { timer, deadline: now + delay, clearTimeoutFn });
+  return { scheduled: true, deadline: now + delay };
+}
+
+export async function reconcileVanityPresence(client, presence, options = {}) {
+  if (!presence?.guild || !presence.member || presence.member.user.bot) return;
   const config = getRepConfig(presence.guild.id);
   if (!config) return;
+  if (presence.status === 'offline') {
+    // Offline/invisible hides the custom status = not repping.
+    return scheduleVanityOfflineRemoval(client, presence.guild, presence.member, options);
+  }
+  if (!Array.isArray(presence.activities)
+    || !['online', 'idle', 'dnd'].includes(presence.status)) return;
+  cancelVanityOfflineRemoval(presence.guild.id, presence.member.id, options);
   await reconcileVanityRep(
     client,
     presence.guild,
@@ -313,12 +479,26 @@ export async function reconcileVanityPresence(client, presence) {
   );
 }
 
-export async function reconcileCachedVanityPresences(client, guild) {
+export async function reconcileCachedVanityPresences(client, guild, options = {}) {
   const config = getRepConfig(guild.id);
   if (!config) return;
   for (const presence of guild.presences.cache.values()) {
-    if (presence.status === 'offline') continue;
-    await reconcileVanityPresence(client, presence);
+    await reconcileVanityPresence(client, presence, options);
+  }
+  // Sweep/boot reconciliation: grant holders with no cached presence
+  // are offline (e.g. offline at bot restart) — schedule removal.
+  // Online holders were handled above; manually assigned roles have
+  // no bot grant and are never touched.
+  if (reppingSettings(guild.id).vanityOfflineRemoveEnabled
+    && config.vanity_vc_enabled && config.vanity_code) {
+    for (const grant of listRepRoleGrants(guild.id, 'vanity_vc')) {
+      if (!grant.granted_by_bot) continue;
+      if (guild.presences.cache.has(grant.user_id)) continue;
+      const member = guild.members.cache.get(grant.user_id)
+        ?? await guild.members.fetch(grant.user_id).catch(() => null);
+      if (!member || member.user?.bot) continue;
+      scheduleVanityOfflineRemoval(client, guild, member, options);
+    }
   }
 }
 

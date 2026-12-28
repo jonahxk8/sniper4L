@@ -21,7 +21,10 @@ import { startIconCyclerService } from './iconCycler.js';
 import { handleOwnerLeft, handlePersonalRoleDeleted } from './personalRoles.js';
 import { handleVoiceStateUpdate, startVoiceAwardServices } from './voiceAwards.js';
 import { handleVoiceAuditEntry } from './voiceAbuse.js';
-import { applyTop10VoicePermissions, applyVanityVoicePermissions, reconcileVanityPresence } from './repRewards.js';
+import {
+  applyTop10VoicePermissions, applyVanityVoicePermissions, ensurePicLinkPerms,
+  reconcileCachedVanityPresences, reconcileVanityPresence,
+} from './repRewards.js';
 import { recordAuditEntry } from './vanityGuard.js';
 import { startBackupService } from './backups.js';
 import { startCleanupService } from './cleanup.js';
@@ -96,6 +99,16 @@ client.once(Events.ClientReady, async (c) => {
   compactTracking();
   for (const guild of client.guilds.cache.values()) {
     try { backfillTagEvents(guild.id); } catch { /* audit log backfill is best-effort */ }
+  }
+  for (const guild of client.guilds.cache.values()) {
+    // Boot: pic/link perms on Rep/Vanity roles + vanity offline sweep
+    // (members offline at restart lose Vanity VC after the debounce).
+    await ensurePicLinkPerms(client, guild).catch((error) => {
+      console.error('[rep-role]', { guildId: guild.id, action: 'pic-link-boot', outcome: 'failed', error: error.message });
+    });
+    await reconcileCachedVanityPresences(client, guild).catch((error) => {
+      console.error('[vanity-reward]', { guildId: guild.id, action: 'boot-sweep', outcome: 'failed', error: error.message });
+    });
   }
   for (const guild of client.guilds.cache.values()) {
     if (!getGuardConfig(guild.id)?.enabled) continue;
