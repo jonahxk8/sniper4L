@@ -11,7 +11,7 @@
 // is hidden, so they are not repping it) — after a short anti-flap
 // debounce. Offline never touches tag Rep/FG roles.
 import {
-  getGuildSetting, getRepConfig, getTagConfig, getTagMember,
+  db, getGuildSetting, getRepConfig, getTagConfig, getTagMember,
   listAllPersonalShares, listMilestoneGrants, listPersonalRoles,
   listRepRoleGrants, listTagMembers, setGuildSetting,
 } from './database.js';
@@ -122,33 +122,118 @@ export function reppingSweepHealth(guildId) {
   return sweepHealth.get(guildId) ?? null;
 }
 
-// --- Revoke DM ---
-// Tag drops keep the once-per-drop welcome-back DM in streaks.js
-// (custom template support); this covers vanity drops and is the
-// shared wording for instant revocation.
+// --- Revoke / warning DMs (phase 9: minimal, combined, deduped) ---
+// One small DM per drop event: title + one short line + a compact
+// "Perks lost" bullet list + one restore line. No field stack, no
+// empty fields, no footer — same minimalism as the thank-you embed.
+// Instant losses and the FG 3-hour warning ride in the SAME DM (the
+// FG line carries the exact deadline); holders still get their own
+// warning. Logs stay detailed; DMs do not.
+//
+// Dedupe: an idempotency claim per guild/user/kind inside a rolling
+// window, persisted in rep_thanks. The old guard keyed on the exact
+// drop millisecond and re-armed on re-adopt, so a tag flap (drop ->
+// re-add -> drop inside a minute, or event + sweep double-fire)
+// sent identical DMs twice. A window claim sends once.
+export const REVOKE_DM_WINDOW_MS = 5 * 60_000;
+
+export function claimDmOnce(guildId, userId, kind, {
+  now = Date.now(), windowMs = REVOKE_DM_WINDOW_MS, value = null,
+} = {}) {
+  const key = `dm:${kind}`;
+  const row = db.prepare(
+    'SELECT last_at, last_value FROM rep_thanks WHERE guild_id = ? AND user_id = ? AND kind = ?',
+  ).get(guildId, userId, key);
+  if (row?.last_at && now - row.last_at < windowMs) return false;
+  if (value !== null && row?.last_value === String(value)
+    && row?.last_at && now - row.last_at < 24 * 60 * 60_000) return false;
+  db.prepare(`INSERT INTO rep_thanks (guild_id, user_id, kind, last_at, last_value, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(guild_id, user_id, kind) DO UPDATE SET
+      last_at = excluded.last_at, last_value = excluded.last_value,
+      updated_at = excluded.updated_at`)
+    .run(guildId, userId, key, now, value === null ? null : String(value), now);
+  return true;
+}
+
+// Pure: deduped, non-empty perk lines.
+export function cleanPerksLost(perksLost = []) {
+  return [...new Set((perksLost ?? [])
+    .map((perk) => String(perk ?? '').trim()).filter(Boolean))];
+}
+
+// Pure: the FG line for a perks-lost list. Covers every FG state so
+// the DM never silently omits the FG role: grace deadline (new or
+// already running), kept via VC perms, or already dropped.
+export function fgPerkLine(fg = null) {
+  if (!fg) return null;
+  const name = fg.roleName ? `FG role **${fg.roleName}**` : 'Your FG role';
+  const shared = fg.holder ? ' (shared)' : '';
+  if (fg.keptViaVc) return `${name}${shared} — kept, your VC perms still qualify you`;
+  if (fg.deadline) {
+    const unix = Math.floor(fg.deadline / 1000);
+    return `${name}${shared} — drops <t:${unix}:R> unless you rep again`;
+  }
+  if (fg.dropped) return `${name}${shared} — removed`;
+  return null;
+}
+
+// Pure: minimal DM body — short line, perks bullets, restore line.
+export function minimalDmSummary({ line, perksLost = [], restoreLine = null } = {}) {
+  const parts = [String(line ?? '').trim()];
+  const perks = cleanPerksLost(perksLost);
+  if (perks.length) {
+    parts.push(`**Perks lost**\n${perks.map((perk) => `• ${perk}`).join('\n')}`);
+  }
+  if (restoreLine) parts.push(String(restoreLine).trim());
+  return parts.filter(Boolean).join('\n\n');
+}
+
+// Vanity/offline revoke DM (tag drops use the combined DM in
+// streaks.js, which shares this builder + dedupe). `fg` carries the
+// FG outcome of the same drop so it is mentioned in this one DM
+// instead of a second warning DM.
 export async function sendRevokeDm(client, guild, member, {
-  kind = 'tag', tag = null, reason = null,
+  kind = 'tag', tag = null, reason = null, perksLost = null, fg = null,
+  now = Date.now(),
 } = {}) {
   const settings = reppingSettings(guild.id);
   if (!settings.revokeDmEnabled || !member) return false;
-  const grace = 0; // Rep/vanity roles always revoke instantly
-  const what = kind === 'vanity' && reason === 'offline'
-    ? `You went offline, so you are not repping the **${guild.name}** vanity${tag ? ` (**/${tag}**)` : ''} right now. Come back online with it in your status to get **Vanity VC** back.`
+  if (!claimDmOnce(guild.id, member.id, `revoke-${kind}`, { now })) return false;
+  const offline = kind === 'vanity' && reason === 'offline';
+  const title = offline
+    ? 'Vanity VC removed'
     : kind === 'vanity'
-    ? `You stopped repping the **${guild.name}** vanity${tag ? ` (**/${tag}**)` : ''} in your status.`
-    : `You stopped repping the **${guild.name}** tag${tag ? ` (**${tag}**)` : ''}.`;
-  const consequence = grace > 0
-    ? `Your rep roles expire in **${formatGrace(grace)}** — rep again before then to keep them.`
-    : 'Your rep roles were removed. Rep again to get them back.';
+      ? 'You stopped repping the vanity'
+      : 'You stopped repping the tag';
+  const line = offline
+    ? `You went offline in **${guild.name}**, so you are not repping the vanity right now.`
+    : kind === 'vanity'
+      ? `You took **/${tag ?? 'the vanity'}** out of your status in **${guild.name}**.`
+      : `You dropped the **${guild.name}** tag.`;
+  let perks = perksLost;
+  if (!perks) {
+    perks = [];
+    if (kind === 'vanity') {
+      const repConfig = getRepConfig(guild.id);
+      const roleId = repConfig?.vanity_vc_role_id;
+      perks.push(`${roleId ? `<@&${roleId}>` : '**Vanity VC**'} voice perms (mute/deafen)`
+        + `${settings.vanityPicLinkPermsEnabled ? ' + pic/link perms' : ''}`);
+    }
+  }
+  const fgLine = fgPerkLine(fg);
+  if (fgLine) perks = [...perks, fgLine];
+  const restoreLine = offline
+    ? 'Come back online with the vanity in your status to get it back.'
+    : kind === 'vanity'
+      ? `Put **/${tag ?? 'the vanity'}** back in your status to get your perks back.`
+      : 'Re-add the tag to get your perks back.';
   return sendBleedDm(client, member.user ?? member, guild, {
-    title: grace > 0 ? 'Your rep roles are expiring' : 'Your rep roles were removed',
+    title,
     alert: true,
-    summary: `${personLabel(member)} ${what} ${consequence}`,
-    fields: [
-      { name: 'Server', value: `**${guild.name}**`, inline: true },
-      { name: 'Revocation', value: grace > 0 ? `In ${formatGrace(grace)}` : 'Instant', inline: true },
-      ...(tag ? [{ name: kind === 'vanity' ? 'Vanity' : 'Tag', value: kind === 'vanity' ? `/${tag}` : tag, inline: true }] : []),
-    ],
+    summary: minimalDmSummary({ line, perksLost: perks, restoreLine }),
+    fields: [],
+    footer: null,
   });
 }
 
@@ -254,12 +339,17 @@ export function reppingDrift(guild, now = Date.now()) {
 }
 
 // --- FG grace warning DMs ---
-// Sent immediately when FG grace starts, again if it expires, and a
-// short confirmation if re-repping saves the role. Closed DMs are
-// logged and never block revocation.
-async function fgDm(client, guild, member, options, failTitle) {
+// Minimal like every revoke DM. The member whose drop started grace
+// normally hears about it inside the combined drop DM (perks lost +
+// FG deadline); these standalone DMs cover holders, sweep-started
+// grace, expiry, and the saved confirmation. Closed DMs are logged
+// and never block revocation.
+async function fgDm(client, guild, member, options, failTitle, dedupe = null) {
   if (!reppingSettings(guild.id).fgWarningDmEnabled || !member) return false;
-  const sent = await sendBleedDm(client, member.user ?? member, guild, options);
+  if (dedupe && !claimDmOnce(guild.id, member.id, dedupe.kind, dedupe)) return false;
+  const sent = await sendBleedDm(client, member.user ?? member, guild, {
+    ...options, fields: [], footer: null,
+  });
   if (!sent) {
     logEvent(client ?? guild?.client ?? null, guild, 'roles', {
       title: failTitle,
@@ -270,46 +360,52 @@ async function fgDm(client, guild, member, options, failTitle) {
 }
 
 export async function sendFgGraceWarningDm(client, guild, member, {
-  deadline, roleName = null, holder = false,
+  deadline, roleName = null, holder = false, perksLost = null, now = Date.now(),
 } = {}) {
   const settings = reppingSettings(guild.id);
   const unix = Math.floor(deadline / 1000);
+  const perks = perksLost ?? [
+    fgPerkLine({ deadline, roleName, holder }),
+    ...(holder ? [] : ['FG share slots for everyone holding your role']),
+  ];
   return fgDm(client, guild, member, {
     title: 'Your FG role drops soon',
     alert: true,
-    summary: `${personLabel(member)} you stopped repping in **${guild.name}**. `
-      + `Your ${holder ? 'shared ' : ''}FG role${roleName ? ` (**${roleName}**)` : ''} drops in **${formatGrace(settings.fgGraceMinutes)}** `
-      + `(<t:${unix}:R>, at <t:${unix}:F>) unless you rep the tag again or re-qualify via VC perms.`,
-    fields: [
-      { name: 'Server', value: `**${guild.name}**`, inline: true },
-      { name: 'FG role drops', value: `<t:${unix}:R>`, inline: true },
-      { name: 'Deadline', value: `<t:${unix}:F>`, inline: true },
-    ],
-  }, 'FG warning DM failed');
+    summary: minimalDmSummary({
+      line: `You stopped repping in **${guild.name}**. Your ${holder ? 'shared ' : ''}FG role${roleName ? ` **${roleName}**` : ''} drops in **${formatGrace(settings.fgGraceMinutes)}** (<t:${unix}:R>).`,
+      perksLost: perks,
+      restoreLine: 'Rep the tag again (or re-qualify via VC perms) before then to keep it.',
+    }),
+  }, 'FG warning DM failed', {
+    kind: `fg-warn-${holder ? 'holder' : 'owner'}`, now,
+    value: `${deadline}:${holder ? 'holder' : 'owner'}:${roleName ?? ''}`,
+  });
 }
 
 export async function sendFgDroppedDm(client, guild, member, {
-  roleName = null, holder = false,
+  roleName = null, holder = false, perksLost = null, now = Date.now(),
 } = {}) {
   const settings = reppingSettings(guild.id);
+  const perks = perksLost ?? [
+    fgPerkLine({ dropped: true, roleName, holder }),
+    ...(holder ? [] : ['FG share slots for everyone holding your role']),
+  ];
   return fgDm(client, guild, member, {
     title: 'Your FG role dropped',
     alert: true,
-    summary: `${personLabel(member)} your ${holder ? 'shared ' : ''}FG role${roleName ? ` (**${roleName}**)` : ''} in **${guild.name}** dropped because you stopped repping. `
-      + `Rep the tag again (or re-qualify via VC perms) within ${settings.fgRetentionDays} days to get it back as it was.`,
-    fields: [
-      { name: 'Server', value: `**${guild.name}**`, inline: true },
-      { name: 'Restore window', value: `${settings.fgRetentionDays} days`, inline: true },
-    ],
-  }, 'FG dropped DM failed');
+    summary: minimalDmSummary({
+      line: `Your ${holder ? 'shared ' : ''}FG role${roleName ? ` **${roleName}**` : ''} in **${guild.name}** dropped because you stopped repping.`,
+      perksLost: perks,
+      restoreLine: `Rep the tag again (or re-qualify via VC perms) within ${settings.fgRetentionDays} days to get it back as it was.`,
+    }),
+  }, 'FG dropped DM failed', { kind: `fg-dropped-${holder ? 'holder' : 'owner'}`, now });
 }
 
 export async function sendFgSavedDm(client, guild, member, {
-  roleName = null, holder = false,
+  roleName = null, holder = false, now = Date.now(),
 } = {}) {
   return fgDm(client, guild, member, {
     title: 'Your FG role is safe',
-    summary: `${personLabel(member)} you are repping again in **${guild.name}**, so your ${holder ? 'shared ' : ''}FG role${roleName ? ` (**${roleName}**)` : ''} stays. The drop warning is cancelled.`,
-    fields: [{ name: 'Server', value: `**${guild.name}**`, inline: true }],
-  }, 'FG saved DM failed');
+    summary: `You are repping again in **${guild.name}**, so your ${holder ? 'shared ' : ''}FG role${roleName ? ` **${roleName}**` : ''} stays.`,
+  }, 'FG saved DM failed', { kind: `fg-safe-${holder ? 'holder' : 'owner'}`, now });
 }

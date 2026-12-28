@@ -1,6 +1,6 @@
 import { Collection } from 'discord.js';
 import {
-  db, getRepConfig, getRepRoleGrant, getTagConfig, getTagMember,
+  db, getPersonalRole, getRepConfig, getRepRoleGrant, getTagConfig, getTagMember,
   listAllPersonalShares, listMilestoneGrants, listPersonalRoles, listRepRoleGrants,
   listTagMembers, tagLogChannelId, upsertTagConfig, upsertTagMember,
 } from './database.js';
@@ -8,6 +8,7 @@ import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
 import {
   recordAdoption, recordDrop, removeMilestoneRoles, sendWelcomeBackDm, streakDays,
+  tierForMember,
 } from './streaks.js';
 import { badgeName, parseBadgeHash, primaryGuildState, readPrimaryGuild, tagTransition } from './guildTag.js';
 import { sendRepThanks, setThanksState } from './repThanks.js';
@@ -181,23 +182,55 @@ async function reconcileMember(client, guild, member) {
       // upsert clears wearing_state (upsert preserves the streak columns).
       recordDrop(guild.id, member.id, dropAt);
       setThanksState(guild.id, member.id, 'tier', { lastValue: 'Bronze' });
+      // Perks-lost snapshot BEFORE anything is revoked: only what the
+      // member actually had (bot-granted roles, milestone grants,
+      // tier share slots, streak). The FG line is added from the FG
+      // outcome below so the one DM covers instant losses + the
+      // 3-hour FG warning together.
+      const perksLost = [];
+      const repConfig = getRepConfig(guild.id);
+      const repGrant = getRepRoleGrant(guild.id, member.id, 'rep');
+      if (repGrant?.granted_by_bot && repConfig?.rep_role_id) {
+        perksLost.push(`<@&${repConfig.rep_role_id}> role`
+          + `${reppingSettings(guild.id).repPicLinkPermsEnabled ? ' with pic/link perms' : ''}`);
+      }
+      if (rewardGrantedByBot && config.reward_role_id
+        && config.reward_role_id !== repConfig?.rep_role_id
+        && fresh.roles.cache.has(config.reward_role_id)) {
+        perksLost.push(`<@&${config.reward_role_id}> reward role`);
+      }
+      for (const grant of listMilestoneGrants(guild.id, member.id)) {
+        if (grant.role_id) {
+          perksLost.push(`<@&${grant.role_id}> milestone role (${grant.milestone_days}d)`);
+        }
+      }
+      const ownFg = getPersonalRole(guild.id, member.id);
+      if (ownFg?.active && !ownFg.fg_exempt) {
+        const tier = tierForMember(guild.id, member.id, { now: dropAt });
+        perksLost.push(`FG share slots (**${tier.perks.shareSlots}**, ${tier.name} tier)`);
+      }
+      if (endedStreakDays > 0) perksLost.push(`Your **${endedStreakDays}d** streak`);
       let fgResult = null;
       try {
-        // Rep role: instant. FG role: 3-hour grace + warning DM
-        // (handleFgQualificationLoss), unless VC perms still qualify.
+        // Rep role: instant. FG role: 3-hour grace, mentioned in the
+        // combined DM below (warnSelf off when that DM will send;
+        // holders still get their own warning).
         await reconcileTagRepRole(guild, fresh, 'dropped');
-        fgResult = await handleFgQualificationLoss(guild, fresh,
-          { tagDropped: true, reason: 'stopped repping the tag', now: dropAt });
+        fgResult = await handleFgQualificationLoss(guild, fresh, {
+          tagDropped: true, reason: 'stopped repping the tag', now: dropAt,
+          warnSelf: !reppingSettings(guild.id).revokeDmEnabled,
+        });
       } catch (error) {
         console.error('[rep-role]', { guildId: guild.id, userId: member.id, action: 'revoke', outcome: 'failed', error: error.message });
       }
       await removeMilestoneRoles(client, guild, fresh).catch((error) => {
         console.error('[milestones]', { guildId: guild.id, userId: member.id, action: 'remove-on-drop', outcome: 'failed', error: error.message });
       });
-      // Once per drop, bleed style; silently skipped if DMs are closed.
+      // One minimal combined DM per drop (deduped by window claim);
+      // silently skipped if DMs are closed.
       await sendWelcomeBackDm(client, guild, fresh, {
         tag: previous?.tag ?? config.observed_tag ?? null, now: dropAt, dropAt,
-        fgDeadline: fgResult?.scheduled ? fgResult.deadline : null,
+        fg: fgResult?.fg ?? null, perksLost, endedStreakDays,
       }).catch(() => false);
       if (config.remove_on_drop && config.reward_role_id && rewardGrantedByBot) {
         const role = await guild.roles.fetch(config.reward_role_id).catch(() => null);

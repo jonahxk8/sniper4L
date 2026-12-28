@@ -364,14 +364,24 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity, {
         // Unknown tag state never revokes (handled inside).
         // Offline removal never touches FG (tag/FG are account-level);
         // only a confirmed status removal can end FG qualification.
-        if (fgEffects) await handleFgQualificationLoss(guild, member, {
-          reason: 'stopped repping the vanity',
-        }).catch((error) => {
-          console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'vanity-loss', outcome: 'failed', error: error.message });
-        });
+        // Combined DM: the FG outcome (grace deadline / kept via VC)
+        // rides in the one revoke DM below instead of a second
+        // warning DM to the same member.
+        let fgResult = null;
+        if (fgEffects) {
+          fgResult = await handleFgQualificationLoss(guild, member, {
+            reason: 'stopped repping the vanity',
+            warnSelf: disabled || !reppingSettings(guild.id).revokeDmEnabled,
+          }).catch((error) => {
+            console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'vanity-loss', outcome: 'failed', error: error.message });
+            return null;
+          });
+        }
         if (!disabled) {
-          await sendRevokeDm(client, guild, member,
-            { kind: 'vanity', tag: config.vanity_code, reason }).catch(() => false);
+          await sendRevokeDm(client, guild, member, {
+            kind: 'vanity', tag: config.vanity_code, reason,
+            fg: fgResult?.fg ?? null,
+          }).catch(() => false);
         }
       }
     }

@@ -1,6 +1,7 @@
 import { PermissionFlagsBits } from 'discord.js';
 import {
   db, deleteMilestoneGrant, getGuildSetting, getPersonalRole, getPersonalRoleConfig,
+  getRepConfig,
   getTagMember, insertTagEvent, listMilestoneGrants, listTagEvents, listTagMembers,
   setGuildSetting, setMilestoneGrant, getMilestoneGrant,
 } from './database.js';
@@ -9,7 +10,9 @@ import { logEvent, sendBleedDm } from './logs.js';
 import { renderTemplate } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { markBotAction } from './botActions.js';
-import { formatGrace, reppingSettings } from './repping.js';
+import {
+  claimDmOnce, fgPerkLine, minimalDmSummary, reppingSettings,
+} from './repping.js';
 
 // Rep streaks, tiers, milestones, leaderboard, welcome-back DM (phase 2).
 // Data lives on guild_tag_member: wearing_since (current session start),
@@ -375,20 +378,27 @@ export function startStreakService(client, { intervalMs = 60 * 60 * 1000 } = {})
   return streakTimer;
 }
 
-// --- Revoke / welcome-back DM ---
-// Once per drop (welcome_dm_drop_at guard), bleed style, DM-closed
-// silent. Wording follows the repping system: instant revocation by
-// default, or the opt-in grace period. Toggle: repping revokeDmEnabled
-// (legacy streaks welcomeDmEnabled is honored as the fallback).
-export async function sendWelcomeBackDm(client, guild, member, { tag = null, now = Date.now(), dropAt = null, fgDeadline = null } = {}) {
+// --- Revoke / welcome-back DM (phase 9: minimal + combined) ---
+// ONE small DM per tag drop: title + one short line + "Perks lost"
+// bullets (computed by the caller from what the member actually had
+// before revocation, FG deadline included) + one restore line. No
+// field stack, no footer. Dedupe is a rolling-window claim
+// (claimDmOnce): the old exact-drop-millisecond guard re-armed on
+// re-adopt, so a tag flap sent identical DMs twice. Toggle: repping
+// revokeDmEnabled (legacy streaks welcomeDmEnabled is the fallback).
+// A custom welcomeDmMessage replaces the short line only; the perks
+// list still appends.
+export async function sendWelcomeBackDm(client, guild, member, {
+  tag = null, now = Date.now(), dropAt = null, fgDeadline = null,
+  fg = null, perksLost = null, endedStreakDays = 0,
+} = {}) {
   const settings = streakSettings(guild.id);
   const repping = reppingSettings(guild.id);
   if (!repping.revokeDmEnabled || !member) return false;
   ensureTagRow(guild.id, member.id, now);
   const row = getTagMember(guild.id, member.id);
   const dropKey = dropAt ?? row?.last_drop_at ?? now;
-  if (row?.welcome_dm_drop_at === dropKey) return false;
-  // Mark before sending so a retry/closed DM never double-sends for this drop.
+  if (!claimDmOnce(guild.id, member.id, 'revoke-tag', { now })) return false;
   db.prepare('UPDATE guild_tag_member SET welcome_dm_drop_at = ? WHERE guild_id = ? AND user_id = ?')
     .run(dropKey, guild.id, member.id);
   const custom = settings.welcomeDmMessage
@@ -399,25 +409,35 @@ export async function sendWelcomeBackDm(client, guild, member, { tag = null, now
       tag: tag ?? '',
     }).trim()
     : '';
-  const grace = repping.fgGraceMinutes;
-  const fgNote = fgDeadline
-    ? ` Your FG role drops in **${formatGrace(grace)}** (<t:${Math.floor(fgDeadline / 1000)}:R>) unless you rep again or re-qualify via VC perms.`
-    : '';
-  const summary = custom
-    || `${personLabel(member)} dropped the **${guild.name}** tag. Your Rep role was removed instantly — re-add the ${tag ? `**${tag}** ` : ''}tag to get it back.${fgNote}`;
+  const line = custom
+    || `You dropped the **${guild.name}** tag${tag ? ` (**${tag}**)` : ''}.`;
+  let perks = perksLost;
+  if (!perks) {
+    perks = [];
+    const repConfig = getRepConfig(guild.id);
+    if (repConfig?.rep_role_enabled) {
+      perks.push(`${repConfig.rep_role_id ? `<@&${repConfig.rep_role_id}>` : '**Rep**'} role`
+        + `${repping.repPicLinkPermsEnabled ? ' with pic/link perms' : ''}`);
+    }
+    if (endedStreakDays > 0) perks.push(`Your **${endedStreakDays}d** streak`);
+  }
+  const fgInfo = fg ?? (fgDeadline ? { deadline: fgDeadline } : null);
+  const fgLine = fgPerkLine(fgInfo);
+  if (fgLine && !perks.some((perk) => perk.includes('FG role'))) {
+    perks = [...perks, fgLine];
+  }
   return sendBleedDm(client, member.user ?? member, guild, {
-    title: 'Your rep roles were removed',
+    title: 'You stopped repping the tag',
     alert: true,
-    summary,
-    fields: [
-      { name: 'Server', value: `**${guild.name}**`, inline: true },
-      { name: 'Rep role', value: 'Removed instantly', inline: true },
-      ...(fgDeadline ? [{ name: 'FG role drops', value: `<t:${Math.floor(fgDeadline / 1000)}:R>`, inline: true }] : []),
-      ...(tag ? [{ name: 'Tag', value: tag, inline: true }] : []),
-    ],
+    summary: minimalDmSummary({
+      line,
+      perksLost: perks,
+      restoreLine: `Re-add the ${tag ? `**${tag}** ` : ''}tag to get your perks back.`,
+    }),
+    fields: [],
+    footer: null,
   });
 }
-
 
 // Append-only tag event log: backfill from existing state without
 // resetting anyone (idempotent dedupe keys), and recompute streak /

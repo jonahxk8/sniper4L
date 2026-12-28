@@ -151,10 +151,13 @@ test('confirmed tag drop: Rep/reward/milestone instant, FG 3h grace + warning DM
   const row = database.getPersonalRole(guild.id, owner.id);
   assert.ok(row.remove_after >= before + 3 * 3600_000 - 5000);
   assert.ok(row.remove_after <= Date.now() + 3 * 3600_000 + 5000);
-  assert.ok(owner.dms.some((d) => d.includes('FG role drops soon')), 'owner warned');
-  assert.ok(owner.dms.some((d) => d.includes('<t:')), 'deadline in DM');
+  // Phase 9: owner gets ONE combined minimal DM (perks lost + FG
+  // deadline); the holder still gets their own FG warning.
+  assert.equal(owner.dms.length, 1, 'one combined DM for the owner');
+  assert.ok(owner.dms[0].includes('Perks lost'), 'perks lost listed');
+  assert.ok(owner.dms[0].includes('FG role'), 'FG mentioned');
+  assert.ok(owner.dms[0].includes('<t:'), 'FG deadline in DM');
   assert.ok(holder.dms.some((d) => d.includes('FG role drops soon')), 'holder warned');
-  assert.ok(owner.dms.some((d) => d.includes('rep roles were removed')), 'revoke DM');
 });
 
 test('re-repping within FG grace cancels drop and DMs saved', async () => {
@@ -249,7 +252,7 @@ test('vanity drop revokes Vanity VC instantly; offline removal is debounced (pha
   assert.ok(member.roles.cache.has(vanityRole.id), 'offline removal waits out the debounce');
   await repRewards.reconcileVanityPresence(null, presence('online', 'hello'));
   assert.ok(!member.roles.cache.has(vanityRole.id), 'confirmed status removal revokes instantly');
-  assert.ok(member.dms.some((d) => d.includes('rep roles were removed')));
+  assert.ok(member.dms.some((d) => d.includes('You stopped repping the vanity')));
 });
 
 test('FG grace config respected: 0 = instant FG drop, custom hours', async () => {

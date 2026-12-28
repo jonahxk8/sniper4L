@@ -434,7 +434,7 @@ function ownerLabel(guild, userId) {
 
 // Revoke one owner's FG role from everyone and retain it for restore.
 export async function revokeFgRole(guild, ownerId, {
-  reason = 'stopped repping', now = Date.now(),
+  reason = 'stopped repping', now = Date.now(), notifyOwner = true,
 } = {}) {
   const settings = getPersonalRole(guild.id, ownerId);
   if (!settings?.active || settings.fg_exempt) return { revoked: false };
@@ -452,7 +452,8 @@ export async function revokeFgRole(guild, ownerId, {
   logRole(guild, 'FG role revoked',
     `${ownerLabel(guild, ownerId)} ${reason} in **${guild.name}**, so their FG role was removed from everyone (${stripped} holder${stripped === 1 ? '' : 's'}). `
     + `Config and shares are kept for ${reppingSettings(guild.id).fgRetentionDays} days — repping again restores it.`);
-  const owner = await guild.members.fetch(ownerId).catch(() => null);
+  const owner = notifyOwner
+    ? await guild.members.fetch(ownerId).catch(() => null) : null;
   if (owner) await sendFgDroppedDm(guild.client ?? null, guild, owner, { roleName });
   for (const holderId of holderIds) {
     const holder = await guild.members.fetch(holderId).catch(() => null);
@@ -466,7 +467,7 @@ export async function revokeFgRole(guild, ownerId, {
 
 // Strip one holder's shared-FG assignments (share rows retained).
 export async function revokeSharedFgAccess(guild, member, {
-  reason = 'stopped repping', now = Date.now(),
+  reason = 'stopped repping', now = Date.now(), notify = true,
 } = {}) {
   let stripped = 0;
   const retainedUntil = now + fgRetentionMs(guild.id);
@@ -485,7 +486,7 @@ export async function revokeSharedFgAccess(guild, member, {
       { remove_after: null, retained_until: retainedUntil });
   }
   if (stripped) {
-    await sendFgDroppedDm(guild.client ?? null, guild, member, { holder: true });
+    if (notify) await sendFgDroppedDm(guild.client ?? null, guild, member, { holder: true });
     logRole(guild, 'Shared FG access revoked',
       `${personLabel(member)} ${reason} in **${guild.name}**, so ${stripped} shared FG role${stripped === 1 ? ' was' : 's were'} removed. `
       + `Shares are kept for ${reppingSettings(guild.id).fgRetentionDays} days — repping again restores them.`);
@@ -498,69 +499,117 @@ export async function revokeSharedFgAccess(guild, member, {
 // sweeps rely on the stored confirmed state. Unknown data never reaches
 // here as a drop, and a member who still qualifies (tag or VC perms)
 // keeps everything.
+//
+// Phase 9: the result always describes the member's FG state (`fg`)
+// so the combined drop DM can mention it — newly scheduled grace,
+// grace already running from an earlier drop, kept via VC perms, or
+// instantly dropped. Before, only a newly scheduled grace produced
+// a deadline, so the DM silently omitted the FG role in the other
+// cases. `warnSelf: false` suppresses the standalone warning DM to
+// the member themselves when the caller sends the combined drop DM
+// (holders are still warned individually).
 export async function handleFgQualificationLoss(guild, member, {
   tagDropped = false, reason = 'stopped repping', now = Date.now(),
+  warnSelf = true,
 } = {}) {
+  const own = getPersonalRole(guild.id, member.id);
+  const ownFg = own?.active && !own.fg_exempt
+    ? { roleName: own.name ?? null, holder: false } : null;
+  const holderShare = listPersonalSharesForUser(guild.id, member.id)
+    .find((share) => share.owner_id !== member.id && !share.retained_until
+      && getPersonalRole(guild.id, share.owner_id)?.active);
+  const holderFg = !ownFg && holderShare
+    ? {
+      roleName: getPersonalRole(guild.id, holderShare.owner_id)?.name ?? null,
+      holder: true,
+    }
+    : null;
+  const fgBase = ownFg ?? holderFg;
   const vcPerm = hasEarnedVcPerm(guild.id, member.id, member);
   const repping = !tagDropped && !confirmedNotRepping(guild.id, member.id)
     && getTagMember(guild.id, member.id)?.wearing_state === 'wearing';
-  if (repping || vcPerm) return { revoked: false, qualified: true };
+  if (repping) return { revoked: false, qualified: true, fg: null };
+  if (vcPerm) {
+    return {
+      revoked: false, qualified: true, vcPerm: true,
+      fg: fgBase ? { ...fgBase, keptViaVc: true } : null,
+    };
+  }
   // Only a CONFIRMED drop counts: the event itself, or stored
   // removed/other-guild state. Unknown/no-row never revokes.
   if (!tagDropped && !confirmedNotRepping(guild.id, member.id)) {
     // Vanity/top10 loss with unknown tag state: the member may still be
     // repping (unknown never un-wears), so do not revoke FG access.
-    return { revoked: false, qualified: false, unknown: true };
+    return { revoked: false, qualified: false, unknown: true, fg: null };
   }
-  const own = getPersonalRole(guild.id, member.id);
   const grace = fgGraceMs(guild.id);
   if (grace > 0) {
     const deadline = now + grace;
     let scheduled = false;
+    let fgDeadline = null;
     const warned = new Set();
-    const warn = async (target, holder) => {
+    const warn = async (target, holder, warnDeadline = deadline) => {
       if (!target || warned.has(`${target.id}:${holder}`)) return;
       warned.add(`${target.id}:${holder}`);
       await sendFgGraceWarningDm(guild.client ?? null, guild, target, {
-        deadline, roleName: own?.name ?? null, holder,
+        deadline: warnDeadline, roleName: own?.name ?? null, holder,
       });
     };
-    if (own?.active && !own.fg_exempt && !own.remove_after) {
-      upsertPersonalRole(guild.id, member.id,
-        { remove_after: deadline, share_open: 0 });
-      scheduled = true;
-      await warn(member, false);
-      // Holders lose the role too when grace expires: warn them now.
-      for (const share of listPersonalShares(guild.id, member.id)) {
-        updatePersonalShare(guild.id, member.id, share.user_id,
-          { remove_after: deadline });
-        const holder = await guild.members.fetch(share.user_id).catch(() => null);
-        await warn(holder, true);
+    if (ownFg) {
+      if (!own.remove_after) {
+        upsertPersonalRole(guild.id, member.id,
+          { remove_after: deadline, share_open: 0 });
+        scheduled = true;
+        fgDeadline = deadline;
+        if (warnSelf) await warn(member, false);
+        // Holders lose the role too when grace expires: warn them now.
+        for (const share of listPersonalShares(guild.id, member.id)) {
+          updatePersonalShare(guild.id, member.id, share.user_id,
+            { remove_after: deadline });
+          const holder = await guild.members.fetch(share.user_id).catch(() => null);
+          await warn(holder, true);
+        }
+      } else {
+        // Grace already running from an earlier drop: report the
+        // existing deadline so the DM still mentions the FG role.
+        fgDeadline = own.remove_after;
       }
     }
     for (const share of listPersonalSharesForUser(guild.id, member.id)) {
-      if (share.owner_id === member.id || share.remove_after || share.retained_until) continue;
+      if (share.owner_id === member.id || share.retained_until) continue;
       const owner = getPersonalRole(guild.id, share.owner_id);
       if (!owner?.active) continue;
-      updatePersonalShare(guild.id, share.owner_id, member.id,
-        { remove_after: deadline });
-      scheduled = true;
-      await warn(member, true);
+      if (!share.remove_after) {
+        updatePersonalShare(guild.id, share.owner_id, member.id,
+          { remove_after: deadline });
+        scheduled = true;
+        if (!ownFg && !fgDeadline) fgDeadline = deadline;
+        if (warnSelf) await warn(member, true);
+      } else if (!ownFg && !fgDeadline) {
+        fgDeadline = share.remove_after;
+      }
     }
     if (scheduled) {
       logRole(guild, 'FG role expiring',
         `${personLabel(member)} ${reason} in **${guild.name}**. Their FG role drops in ${formatGrace(reppingSettings(guild.id).fgGraceMinutes)} unless they rep again or re-qualify via VC perms. Warning DM sent.`);
     }
     return {
-      revoked: false, scheduled, deadline,
+      revoked: false, scheduled, deadline: fgDeadline,
+      alreadyInGrace: Boolean(fgBase && fgDeadline && !scheduled),
+      fg: fgBase && fgDeadline ? { ...fgBase, deadline: fgDeadline } : null,
       fgGraceMinutes: reppingSettings(guild.id).fgGraceMinutes,
     };
   }
-  const ownerResult = own?.active && !own.fg_exempt
-    ? await revokeFgRole(guild, member.id, { reason, now })
+  const ownerResult = ownFg
+    ? await revokeFgRole(guild, member.id, { reason, now, notifyOwner: warnSelf })
     : { revoked: false };
-  const holderResult = await revokeSharedFgAccess(guild, member, { reason, now });
-  return { revoked: ownerResult.revoked || holderResult.stripped > 0, ...ownerResult, ...holderResult };
+  const holderResult = await revokeSharedFgAccess(guild, member,
+    { reason, now, notify: warnSelf });
+  const revoked = ownerResult.revoked || holderResult.stripped > 0;
+  return {
+    revoked, ...ownerResult, ...holderResult,
+    fg: fgBase && revoked ? { ...fgBase, dropped: true } : null,
+  };
 }
 
 // Back-compat name: schedule (grace) or instantly revoke (default).

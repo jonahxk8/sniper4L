@@ -234,7 +234,12 @@ export async function sendBleedDm(client, user, guild, options) {
   if (!user) return false;
   try {
     await user.send({
-      ...bleedPayload(client, { ...options, footer: options.footer ?? guild?.name ?? null }),
+      // Explicit footer: null means no footer (minimal DMs); only an
+      // omitted footer falls back to the guild name.
+      ...bleedPayload(client, {
+        ...options,
+        footer: options.footer !== undefined ? options.footer : guild?.name ?? null,
+      }),
       allowedMentions: { parse: [] },
     });
     return true;
