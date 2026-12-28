@@ -95,7 +95,7 @@ function homeView(client, guild, userId) {
 
 function tagView(client, guild, userId) {
   const config = getTagConfig(guild.id) ?? upsertTagConfig(guild.id, {});
-  const thanks = repThanksSettings(guild.id);
+  const thanks = repThanksSettings(guild.id, 'tag');
   return configContainer({
     title: 'Server Tag', icon: '🏷️',
     description: 'Tag wearers get the reward role and can make an FG role with ,fg create.',
@@ -103,20 +103,20 @@ function tagView(client, guild, userId) {
       { name: 'Tag Detection', on: Boolean(config.enabled), subtext: `Tag: ${config.observed_tag ?? 'Unknown'} · Badge: ${badgeName(config.observed_badge_type)}` },
       { name: 'Remove Role on Drop', on: Boolean(config.remove_on_drop) },
       { name: 'Adopt/Drop Logs', on: Boolean(config.log_adopt_drop) },
-      { name: 'Thank-You Announcements', on: thanks.enabled, subtext: 'Minimal thanks + earned perks when someone reps' },
-      { name: 'Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the thank-you (announcement is the main surface)' },
-      { name: 'Show Perks', on: thanks.showPerks, subtext: 'List earned perks in the thank-you' },
+      { name: 'Tag Thank-You', on: thanks.enabled, subtext: 'Separate thanks + tag-wearer perks when someone wears the tag' },
+      { name: 'Tag Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the tag thank-you (announcement is the main surface)' },
+      { name: 'Tag Show Perks', on: thanks.showPerks, subtext: 'List tag-wearer perks in the thank-you' },
     ],
     select: { customId: cid(guild.id, userId, 'tag', 'module'), placeholder: 'Edit a module', options: [
       { label: 'Tag Detection', value: 'toggle-system' },
       { label: 'Remove Role on Drop', value: 'toggle-drop' },
       { label: 'Adopt/Drop Logs', value: 'toggle-log' },
-      { label: 'Adoption Message', value: 'message' },
-      { label: 'Thank-You Announcements', value: 'toggle-thanks' },
-      { label: 'Thank-You DM', value: 'toggle-thanks-dm' },
-      { label: 'Show Perks', value: 'toggle-thanks-perks' },
-      { label: 'Thank-You Cooldown', value: 'thanks-cooldown' },
-      { label: 'Preview Thank-You', value: 'thanks-preview' },
+      { label: 'Tag Thank-You Message', value: 'message' },
+      { label: 'Tag Thank-You', value: 'toggle-thanks' },
+      { label: 'Tag Thank-You DM', value: 'toggle-thanks-dm' },
+      { label: 'Tag Show Perks', value: 'toggle-thanks-perks' },
+      { label: 'Tag Thank-You Cooldown', value: 'thanks-cooldown' },
+      { label: 'Preview Tag Thank-You', value: 'thanks-preview' },
     ] },
     extraRows: [
       new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
@@ -133,8 +133,8 @@ function tagView(client, guild, userId) {
       row(`Reward Role: ${roleMention(guild, config.reward_role_id)}`, 'Granted to members wearing the tag', toggleButton(cid(guild.id, userId, 'tag', 'toggle-system'), Boolean(config.enabled))),
       row(`Announcement Channel: ${config.announcement_channel_id ? `<#${config.announcement_channel_id}>` : tagAnnouncementChannelId(config) ? `Using log channel <#${tagAnnouncementChannelId(config)}>` : 'Not set'}`, 'Public adoption/thank-you messages. Clear the picker to fall back to the log channel.', editButton(cid(guild.id, userId, 'tag', 'message'), '✎ Edit')),
       row(`Log Channel: ${config.log_channel_id ? `<#${config.log_channel_id}>` : 'Not set'}`, 'Adopt/drop logs only', toggleButton(cid(guild.id, userId, 'tag', 'toggle-log'), Boolean(config.log_adopt_drop))),
-      row(`Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat thank-you per member inside this window (0 = off)', editButton(cid(guild.id, userId, 'tag', 'thanks-cooldown'), '✎ Edit')),
-      row('Preview Thank-You', 'See the exact embed with your live perks', viewButton(cid(guild.id, userId, 'tag', 'thanks-preview'), 'Preview')),
+      row(`Tag Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat tag thank-you per member inside this window (0 = off); vanity has its own', editButton(cid(guild.id, userId, 'tag', 'thanks-cooldown'), '✎ Edit')),
+      row('Preview Tag Thank-You', 'See the exact tag-wearer embed with your live perks', viewButton(cid(guild.id, userId, 'tag', 'thanks-preview'), 'Preview')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'tag'),
   });
@@ -189,6 +189,7 @@ function repView(client, guild, userId) {
 
 function voiceView(client, guild, userId) {
   const rep = getRepConfig(guild.id) ?? upsertRepConfig(guild.id, {});
+  const thanks = repThanksSettings(guild.id, 'vanity');
   return configContainer({
     title: 'Voice Rewards', icon: '🎙️',
     description: 'Top 10 VC and Vanity VC are two separate roles with separate permissions.',
@@ -197,6 +198,9 @@ function voiceView(client, guild, userId) {
       { name: 'Weekly Top 10', on: Boolean(rep.top10_weekly_enabled) },
       { name: 'Vanity VC', on: Boolean(rep.vanity_vc_enabled), subtext: `${roleMention(guild, rep.vanity_vc_role_id)} · code: ${rep.vanity_code ? `/${rep.vanity_code}` : 'not set'}` },
       { name: 'Abuse Guard', on: Boolean(rep.abuse_guard_enabled), subtext: `${rep.abuse_threshold} actions per ${rep.abuse_window_minutes}m` },
+      { name: 'Vanity Thank-You', on: thanks.enabled, subtext: 'Separate thanks + voice-perm perks for vanity-status reppers' },
+      { name: 'Vanity Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the vanity thank-you' },
+      { name: 'Vanity Show Perks', on: thanks.showPerks, subtext: 'List vanity perks in the thank-you' },
     ],
     select: { customId: cid(guild.id, userId, 'voice', 'module'), placeholder: 'Edit a module', options: [
       { label: 'Daily Top 10', value: 'toggle-daily' },
@@ -205,10 +209,18 @@ function voiceView(client, guild, userId) {
       { label: 'Abuse Guard', value: 'toggle-abuse' },
       { label: 'Vanity Code', value: 'vanity-code' },
       { label: 'Abuse Threshold/Window', value: 'abuse-settings' },
+      { label: 'Vanity Thank-You Message', value: 'vanity-message' },
+      { label: 'Vanity Thank-You', value: 'toggle-vanity-thanks' },
+      { label: 'Vanity Thank-You DM', value: 'toggle-vanity-thanks-dm' },
+      { label: 'Vanity Show Perks', value: 'toggle-vanity-thanks-perks' },
+      { label: 'Vanity Thank-You Cooldown', value: 'vanity-thanks-cooldown' },
+      { label: 'Preview Vanity Thank-You', value: 'vanity-thanks-preview' },
     ] },
     rows: [
       row('Roles', 'Create or repair Top 10 VC, Vanity VC, and Rep roles', editButton(cid(guild.id, userId, 'voice', 'setup'), 'Create/repair')),
       row(`Vanity Code: ${rep.vanity_code ? `/${rep.vanity_code}` : 'Not set'}`, 'Members put this in their Custom Status', editButton(cid(guild.id, userId, 'voice', 'vanity-code'), '✎ Edit')),
+      row(`Vanity Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat vanity thank-you per member inside this window (0 = off); tag has its own', editButton(cid(guild.id, userId, 'voice', 'vanity-thanks-cooldown'), '✎ Edit')),
+      row('Preview Vanity Thank-You', 'See the exact vanity embed with your live perks', viewButton(cid(guild.id, userId, 'voice', 'vanity-thanks-preview'), 'Preview')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'voice'),
   });
@@ -513,18 +525,18 @@ export async function handleConfigComponent(interaction, client) {
     else if (action === 'toggle-system') upsertTagConfig(guild.id, { enabled: !config.enabled });
     else if (action === 'toggle-drop') upsertTagConfig(guild.id, { remove_on_drop: !config.remove_on_drop });
     else if (action === 'toggle-log') upsertTagConfig(guild.id, { log_adopt_drop: !config.log_adopt_drop });
-    else if (action === 'toggle-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id).enabled });
-    else if (action === 'toggle-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id).dmEnabled });
-    else if (action === 'toggle-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id).showPerks });
+    else if (action === 'toggle-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id, 'tag').enabled }, 'tag');
+    else if (action === 'toggle-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id, 'tag').dmEnabled }, 'tag');
+    else if (action === 'toggle-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id, 'tag').showPerks }, 'tag');
     else if (action === 'thanks-cooldown') {
-      return interaction.showModal(modal(guild.id, userId, 'tag', 'thanks-cooldown', 'Thank-you cooldown', [
-        { id: 'hours', label: 'Hours between thank-yous (0-720, 0 = off)', max: 3, value: String(repThanksSettings(guild.id).cooldownHours) },
+      return interaction.showModal(modal(guild.id, userId, 'tag', 'thanks-cooldown', 'Tag thank-you cooldown', [
+        { id: 'hours', label: 'Hours between tag thank-yous (0-720, 0 = off)', max: 3, value: String(repThanksSettings(guild.id, 'tag').cooldownHours) },
       ]));
     } else if (action === 'thanks-preview') {
       const member = interaction.member ?? { id: userId, displayName: interaction.user.username, user: interaction.user };
-      return interaction.reply({ ephemeral: true, embeds: [repThanksPreview(client, guild, member)] });
+      return interaction.reply({ ephemeral: true, embeds: [repThanksPreview(client, guild, member, 'adopted')] });
     } else if (action === 'message') {
-      return interaction.showModal(modal(guild.id, userId, 'tag', 'message', 'Adoption message', [
+      return interaction.showModal(modal(guild.id, userId, 'tag', 'message', 'Tag thank-you message', [
         { id: 'message', label: 'Message ({user.mention} {tag} {server})', paragraph: true, required: false, max: 1000, value: config.adoption_message ?? '' },
       ]));
     } else return;
@@ -585,6 +597,20 @@ export async function handleConfigComponent(interaction, client) {
     } else if (action === 'vanity-code') {
       return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-code', 'Vanity code', [
         { id: 'code', label: 'Code members put in status as /code', max: 32, value: rep.vanity_code ?? '' },
+      ]));
+    } else if (action === 'toggle-vanity-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id, 'vanity').enabled }, 'vanity');
+    else if (action === 'toggle-vanity-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id, 'vanity').dmEnabled }, 'vanity');
+    else if (action === 'toggle-vanity-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id, 'vanity').showPerks }, 'vanity');
+    else if (action === 'vanity-thanks-cooldown') {
+      return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-thanks-cooldown', 'Vanity thank-you cooldown', [
+        { id: 'hours', label: 'Hours between vanity thank-yous (0-720, 0 = off)', max: 3, value: String(repThanksSettings(guild.id, 'vanity').cooldownHours) },
+      ]));
+    } else if (action === 'vanity-thanks-preview') {
+      const member = interaction.member ?? { id: userId, displayName: interaction.user.username, user: interaction.user };
+      return interaction.reply({ ephemeral: true, embeds: [repThanksPreview(client, guild, member, 'vanity')] });
+    } else if (action === 'vanity-message') {
+      return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-message', 'Vanity thank-you message', [
+        { id: 'message', label: 'Message ({user.mention} {tag} {server})', paragraph: true, required: false, max: 1000, value: rep.vanity_message ?? '' },
       ]));
     } else if (action === 'abuse-settings') {
       return interaction.showModal(modal(guild.id, userId, 'voice', 'abuse', 'Abuse guard', [
@@ -714,7 +740,15 @@ export async function handleConfigModal(interaction, client) {
     if (!Number.isFinite(hours) || hours < 0 || hours > 720) {
       throw new BotError('BAD_INPUT', 'Cooldown must be 0-720 hours (0 turns it off).');
     }
-    setRepThanksSettings(guild.id, { cooldownHours: hours });
+    setRepThanksSettings(guild.id, { cooldownHours: hours }, 'tag');
+  } else if (category === 'voice' && action === 'vanity-thanks-cooldown') {
+    const hours = Number(value('hours'));
+    if (!Number.isFinite(hours) || hours < 0 || hours > 720) {
+      throw new BotError('BAD_INPUT', 'Cooldown must be 0-720 hours (0 turns it off).');
+    }
+    setRepThanksSettings(guild.id, { cooldownHours: hours }, 'vanity');
+  } else if (category === 'voice' && action === 'vanity-message') {
+    upsertRepConfig(guild.id, { vanity_message: value('message') || null });
   } else if (category === 'tag' && action === 'message') {
     upsertTagConfig(guild.id, { adoption_message: value('message') || null });
   } else if (category === 'rep' && action === 'max-shares') {

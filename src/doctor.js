@@ -369,9 +369,9 @@ export async function runDoctor(client, guild) {
           ? ['log channel no longer exists'] : []),
         ...(tag?.announcement_channel_id && !guild.channels.cache.has(tag.announcement_channel_id)
           ? ['announcement channel no longer exists'] : []),
-        ...(tag?.enabled && repThanksSettings(guild.id).enabled
+        ...(tag?.enabled && repThanksSettings(guild.id, 'tag').enabled
           && !tag.announcement_channel_id && !tag.log_channel_id
-          ? ['announcement channel (rep thank-yous have nowhere to post)'] : []),
+          ? ['announcement channel (tag-wearer thank-yous have nowhere to post)'] : []),
       ],
       detail: 'Tag detection is on.',
       fix: 'Open /config > Server Tag, or run /setup.',
@@ -397,6 +397,9 @@ export async function runDoctor(client, guild) {
           ? ['Top 10 VC role not created'] : []),
         ...(rep?.vanity_vc_enabled && !rep.vanity_code ? ['vanity code'] : []),
         ...(rep?.vanity_vc_enabled && !rep.vanity_vc_role_id ? ['Vanity VC role not created'] : []),
+        ...(rep?.vanity_vc_enabled && repThanksSettings(guild.id, 'vanity').enabled
+          && !rep.vanity_announcement_channel_id && !tag?.announcement_channel_id && !tag?.log_channel_id
+          ? ['announcement channel (vanity thank-yous have nowhere to post)'] : []),
       ],
       detail: 'Voice rewards are on.',
       fix: 'Open /config > Voice Rewards, or run /rep setup.',

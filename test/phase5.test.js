@@ -92,13 +92,13 @@ test('thank-you embed is minimal guard style with a tidy perks list', () => {
     perks: ['<@&rep-role> role', 'Your own FG role — `,fg create`'],
   });
   const data = embed.toJSON();
-  assert.equal(data.title, 'Thanks for repping, pretz');
+  assert.equal(data.title, 'Thanks for repping the tag, pretz');
   assert.equal(data.color, undefined);
   assert.equal(data.author, undefined);
   assert.equal(data.footer, undefined);
   assert.equal(data.timestamp, undefined);
-  assert.ok(data.description.includes('**pretz** (@1umk) is now repping **/uhh**'));
-  assert.ok(data.description.includes('**Your perks**\n• <@&rep-role> role'));
+  assert.ok(data.description.includes('**pretz** (@1umk) is now wearing the **uhh** tag for **/uhh** (Sword badge)'));
+  assert.ok(data.description.includes('**Tag wearer perks**\n• <@&rep-role> role'));
   assert.ok(!data.description.includes('----'));
 
   const noPerks = thanks.buildRepThanksEmbed(null, {
@@ -140,7 +140,7 @@ test('announcement routing, DM toggle, and cooldown dedupe', async () => {
   assert.equal(guild.sent[0].channel.id, 'ann-chan', 'announcement channel, not log channel');
   const embed = guild.sent[0].payload.embeds[0].toJSON();
   assert.ok(embed.description.includes('Yo <@111111111111111111>, uhh looks good on you in /uhh'));
-  assert.ok(embed.description.includes('Your perks'));
+  assert.ok(embed.description.includes('Tag wearer perks'));
   assert.equal(member.dms.length, 0);
 
   // Drop/re-adopt farming inside the cooldown: suppressed, no spam.
@@ -177,7 +177,7 @@ test('vanity thank-you uses the same minimal embed and routing fallback', async 
   const outcome = await thanks.sendRepThanks(null, guild, member, { kind: 'vanity', tag: 'uhh' });
   assert.equal(outcome.sent, true, 'falls back to log channel when no announcement channel');
   const embed = guild.sent[0].payload.embeds[0].toJSON();
-  assert.equal(embed.title, 'Thanks for repping, pretz');
+  assert.equal(embed.title, 'Thanks for repping the vanity, pretz');
   assert.ok(embed.description.includes('<@&vc-role>'));
   assert.equal(embed.color, undefined);
 });
@@ -220,8 +220,8 @@ test('milestone sweep thanks once with new perks and baselines tier silently', a
   assert.equal(result.thanked, 1);
   assert.equal(guild.sent.length, 1);
   const embed = guild.sent[0].payload.embeds[0].toJSON();
-  assert.equal(embed.title, '7 days repping — thanks, starna');
-  assert.ok(embed.description.includes('Your perks'));
+  assert.equal(embed.title, '7 days wearing the tag — thanks, starna');
+  assert.ok(embed.description.includes('Tag wearer perks'));
   assert.ok(embed.description.includes('Silver tier'), 'new tier perks listed');
 
   // Second sweep: no repeat milestone, no repeat thank-you.
@@ -242,11 +242,11 @@ test('config Tag panel shows thank-you toggles, cooldown, and preview', async ()
   const { configView } = await import('../src/commands/config.js');
   const panel = JSON.stringify(configView('tag', null, guild, 'user-1').components[0].toJSON());
   for (const label of [
-    'Thank-You Announcements', 'Thank-You DM', 'Show Perks',
-    'Thank-You Cooldown: 24h', 'Preview Thank-You',
+    'Tag Thank-You', 'Tag Thank-You DM', 'Tag Show Perks',
+    'Tag Thank-You Cooldown: 24h', 'Preview Tag Thank-You',
   ]) assert.ok(panel.includes(label), `panel missing ${label}`);
 
   const preview = thanks.repThanksPreview(null, guild, fakeMember()).toJSON();
-  assert.equal(preview.title, 'Thanks for repping, pretz');
-  assert.ok(preview.description.includes('Your perks'));
+  assert.equal(preview.title, 'Thanks for repping the tag, pretz');
+  assert.ok(preview.description.includes('Tag wearer perks'));
 });

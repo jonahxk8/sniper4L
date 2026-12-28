@@ -16,12 +16,18 @@ import {
 // config + tier, never hardcoded promises. Only perks actually enabled
 // for the guild are listed.
 //
-// Defaults: announcements ON (posted to the announcement channel,
-// falling back to the tag log channel; nowhere to post = no post),
-// DM version OFF (the announcement is the main surface), perks list
-// ON, 24h cooldown per member per kind so drop/re-adopt farming can't
-// spam. Unknown/null tag data never reaches here — callers only invoke
-// on confirmed transitions.
+// Tag wearers and vanity-status reppers get SEPARATE thank-yous
+// (phase 6): distinct embed identity/copy/perks and independent
+// settings (on/off, DM, show-perks, cooldown, custom template,
+// preview). Tier-up/milestone embeds are tag-side. A member
+// qualifying for both at once receives both embeds; dedupe and
+// cooldowns are per kind.
+//
+// Defaults (each kind): announcements ON, DM version OFF (the
+// announcement is the main surface), perks list ON, 24h cooldown per
+// member per kind so drop/re-adopt farming can't spam. Unknown/null
+// tag data never reaches here — callers only invoke on confirmed
+// transitions.
 
 export const DEFAULT_REP_THANKS_SETTINGS = Object.freeze({
   enabled: true,
@@ -30,8 +36,13 @@ export const DEFAULT_REP_THANKS_SETTINGS = Object.freeze({
   cooldownHours: 24,
 });
 
-export function repThanksSettings(guildId) {
-  const saved = getGuildSetting(guildId, 'repThanks', null) ?? {};
+// Settings group for a thank-you kind: vanity stands alone; tag
+// adoption, tier-ups, and milestones share the tag-wearer settings.
+export function thanksSettingsGroup(kind) {
+  return kind === 'vanity' ? 'vanity' : 'tag';
+}
+
+function normalizeThanksSettings(saved = {}) {
   const cooldown = Number(saved.cooldownHours);
   return {
     enabled: saved.enabled !== false,
@@ -42,10 +53,31 @@ export function repThanksSettings(guildId) {
   };
 }
 
-export function setRepThanksSettings(guildId, patch) {
-  const next = { ...repThanksSettings(guildId), ...patch };
-  next.cooldownHours = Math.min(720, Math.max(0, Number(next.cooldownHours) || 0));
-  return setGuildSetting(guildId, 'repThanks', next);
+// Both groups. Legacy phase-5 flat settings are inherited by BOTH
+// groups, so an existing guild keeps its exact behavior until an
+// admin changes one kind independently.
+export function allRepThanksSettings(guildId) {
+  const saved = getGuildSetting(guildId, 'repThanks', null) ?? {};
+  const legacy = normalizeThanksSettings(saved);
+  return {
+    tag: normalizeThanksSettings({ ...legacy, ...(saved.tag ?? {}) }),
+    vanity: normalizeThanksSettings({ ...legacy, ...(saved.vanity ?? {}) }),
+  };
+}
+
+// Settings for one kind ('tag' default; 'adopted'/'milestone'/'tier'
+// map to tag, 'vanity' to vanity).
+export function repThanksSettings(guildId, kind = 'tag') {
+  return allRepThanksSettings(guildId)[thanksSettingsGroup(kind)];
+}
+
+export function setRepThanksSettings(guildId, patch, kind = 'tag') {
+  const group = thanksSettingsGroup(kind);
+  const all = allRepThanksSettings(guildId);
+  all[group] = normalizeThanksSettings({ ...all[group], ...patch });
+  // Materialize both groups so the untouched kind keeps the values
+  // it inherited from the legacy flat settings.
+  return setGuildSetting(guildId, 'repThanks', all);
 }
 
 // --- Cooldown / dedupe state (rep_thanks table) ---
@@ -77,7 +109,7 @@ export function thanksOnCooldown(lastAt, now, cooldownHours) {
 // Claim the cooldown slot. Returns false when suppressed. Marks before
 // sending so a failed/closed surface never double-posts on retry.
 export function claimThanks(guildId, userId, kind, { now = Date.now(), cooldownHours } = {}) {
-  const hours = cooldownHours ?? repThanksSettings(guildId).cooldownHours;
+  const hours = cooldownHours ?? repThanksSettings(guildId, kind).cooldownHours;
   const state = getThanksState(guildId, userId, kind);
   if (thanksOnCooldown(state?.last_at, now, hours)) return false;
   setThanksState(guildId, userId, kind, { lastAt: now });
@@ -165,23 +197,21 @@ export function buildRepThanksEmbed(client, {
   const display = member?.displayName ?? member?.user?.globalName
     ?? member?.user?.username ?? 'there';
   const titles = {
-    adopted: `Thanks for repping, ${display}`,
-    vanity: `Thanks for repping, ${display}`,
-    milestone: `${milestone} days repping — thanks, ${display}`,
+    adopted: `Thanks for repping the tag, ${display}`,
+    vanity: `Thanks for repping the vanity, ${display}`,
+    milestone: `${milestone} days wearing the tag — thanks, ${display}`,
     tier: `${tier?.name ?? 'New'} tier — thanks, ${display}`,
   };
   const lines = {
-    adopted: `${personLabel(member)} is now repping **${guild.name}**${tag ? ` with the **${tag}** tag` : ''}.`,
+    adopted: `${personLabel(member)} is now wearing ${tag ? `the **${tag}** tag` : 'the server tag'} for **${guild.name}**${badge && badge !== 'Unknown' ? ` (${badge} badge)` : ''}.`,
     vanity: `${personLabel(member)} is repping **${guild.name}** in their status.`,
-    milestone: `${personLabel(member)} hit **${milestone} days** repping **${guild.name}**.`,
-    tier: `${personLabel(member)} reached **${tier?.name ?? 'a new'} tier**${previousTier ? ` (up from ${previousTier})` : ''} repping **${guild.name}**.`,
+    milestone: `${personLabel(member)} hit **${milestone} days** wearing the tag for **${guild.name}**.`,
+    tier: `${personLabel(member)} reached **${tier?.name ?? 'a new'} tier**${previousTier ? ` (up from ${previousTier})` : ''} wearing the tag for **${guild.name}**.`,
   };
   const parts = [customLine?.trim() || lines[kind] || lines.adopted];
   if (showPerks && perks.length) {
-    parts.push(`**Your perks**\n${perks.map((perk) => `• ${perk}`).join('\n')}`);
-  }
-  if (badge && badge !== 'Unknown' && kind === 'adopted') {
-    parts.push(`-# ${badge} badge`);
+    const heading = kind === 'vanity' ? 'Your perks' : 'Tag wearer perks';
+    parts.push(`**${heading}**\n${perks.map((perk) => `• ${perk}`).join('\n')}`);
   }
   return makeEmbed(client, {
     title: titles[kind] ?? titles.adopted,
@@ -231,14 +261,14 @@ export async function sendRepThanks(client, guild, member, {
   kind = 'adopted', tag = null, badgeType = null, milestone = null,
   previousTier = null, now = Date.now(), channelId = undefined,
 } = {}) {
-  const settings = repThanksSettings(guild.id);
+  const settings = repThanksSettings(guild.id, kind);
   if (!settings.enabled) return { sent: false, dm: false, suppressed: true, reason: 'disabled' };
   if (!member || member.user?.bot) return { sent: false, dm: false, suppressed: true, reason: 'bot' };
   if (['adopted', 'vanity'].includes(kind)
     && !claimThanks(guild.id, member.id, kind, { now, cooldownHours: settings.cooldownHours })) {
     logEvent(client, guild, 'tag', {
       title: 'Rep thank-you suppressed',
-      summary: `Thank-you for ${personLabel(member)} in **${guild.name}** was skipped (${settings.cooldownHours}h cooldown).`,
+      summary: `${kind === 'vanity' ? 'Vanity' : 'Tag-wearer'} thank-you for ${personLabel(member)} in **${guild.name}** was skipped (${settings.cooldownHours}h cooldown).`,
       actor: member, dbOnly: true,
       details: { kind, cooldownHours: settings.cooldownHours },
     });
@@ -264,7 +294,7 @@ export async function sendRepThanks(client, guild, member, {
   const sent = await postToChannel(guild, targetChannelId, member, embed);
   const dm = settings.dmEnabled ? await sendThanksDm(member, embed) : false;
   logEvent(client, guild, 'tag', {
-    title: 'Rep thank-you sent',
+    title: kind === 'vanity' ? 'Vanity thank-you sent' : 'Tag-wearer thank-you sent',
     summary: `Thanked ${personLabel(member)} in **${guild.name}** (${kind})${sent ? ' in the announcement channel' : ''}${dm ? ' and by DM' : ''}.`,
     actor: member,
     details: { kind, announced: sent, dm, tier: tier.name, perks: settings.showPerks ? perks : [] },
@@ -274,21 +304,19 @@ export async function sendRepThanks(client, guild, member, {
 
 // Preview embed for the config panel: sample = the admin pressing it,
 // perks computed live for them in this guild.
-export function repThanksPreview(client, guild, member) {
-  const settings = repThanksSettings(guild.id);
-  const { tier, perks } = perksForMember(guild.id, member.id, { kind: 'adopted' });
+export function repThanksPreview(client, guild, member, kind = 'adopted') {
+  const settings = repThanksSettings(guild.id, kind);
+  const { tier, perks } = perksForMember(guild.id, member.id, { kind });
   const tagConfig = getTagConfig(guild.id);
+  const repConfig = getRepConfig(guild.id);
+  const tag = tagConfig?.observed_tag ?? repConfig?.vanity_code ?? null;
+  const badge = tagConfig?.observed_badge_type != null
+    ? badgeName(tagConfig.observed_badge_type) : null;
+  const template = kind === 'vanity' ? repConfig?.vanity_message : tagConfig?.adoption_message;
   return buildRepThanksEmbed(client, {
-    guild, member, kind: 'adopted',
-    tag: tagConfig?.observed_tag ?? null,
-    badge: tagConfig?.observed_badge_type != null
-      ? badgeName(tagConfig.observed_badge_type) : null,
-    perks, showPerks: settings.showPerks, tier,
-    customLine: customThanksLine(tagConfig?.adoption_message, {
-      guild, member, tag: tagConfig?.observed_tag ?? null,
-      badge: tagConfig?.observed_badge_type != null
-        ? badgeName(tagConfig.observed_badge_type) : null,
-    }),
+    guild, member, kind, tag, badge, perks,
+    showPerks: settings.showPerks, tier,
+    customLine: customThanksLine(template, { guild, member, tag, badge }),
   });
 }
 
