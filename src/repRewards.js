@@ -17,7 +17,11 @@ import { sendRepThanks } from './repThanks.js';
 import { canManageRole } from './permissions.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
-import { reppingSettings, sendRevokeDm } from './repping.js';
+import {
+  classifyVanityPresence, clearVanityOfflineRemoved,
+  consumeVanityOfflineRemoved, markVanityOfflineRemoved,
+  reppingSettings, sendRevokeDm,
+} from './repping.js';
 import {
   handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
 } from './personalRoles.js';
@@ -341,24 +345,44 @@ export async function reconcileTagRepRole(guild, member, transition, { now = Dat
 }
 
 export async function reconcileVanityRep(client, guild, member, matchesVanity, {
-  reason = null, fgEffects = true,
+  reason = null, fgEffects = true, presence = null, now = Date.now(),
 } = {}) {
   const config = getRepConfig(guild.id);
   if (!config) return;
   if (!config.vanity_vc_enabled || !config.vanity_code || !matchesVanity) {
+    const disabled = !config.vanity_vc_enabled || !config.vanity_code;
+    // State machine (phase 11): only a CONFIRMED online removal
+    // (online/idle/dnd, vanity absent) DMs. Cached presence wins
+    // over the event snapshot; offline/unknown is silent removal;
+    // actually-repping means the event was stale — do nothing.
+    let effectiveReason = reason;
+    if (!disabled && reason !== 'offline') {
+      const current = guild.presences?.cache?.get(member.id) ?? presence;
+      const state = classifyVanityPresence(current, config.vanity_code);
+      if (state === 'online-repping') return { removed: false, stale: true };
+      if (state !== 'online-removed') effectiveReason = 'offline';
+    }
     const grant = getRepRoleGrant(guild.id, member.id, 'vanity_vc');
     if (grant) {
       const removed = await removeRewardRole(guild, member, 'vanity_vc');
       if (removed && grant.granted_by_bot) {
-        const disabled = !config.vanity_vc_enabled || !config.vanity_code;
         logEvent(client, guild, 'roles', {
           title: 'Vanity VC revoked',
           summary: disabled
             ? `${personLabel(member)} lost **Vanity VC** in **${guild.name}** because vanity rewards were turned off.`
-            : reason === 'offline'
+            : effectiveReason === 'offline'
               ? `${personLabel(member)} went offline, so **Vanity VC** was removed in **${guild.name}** (offline = not repping the vanity). Coming back online with the vanity in their status restores it.`
               : `${personLabel(member)} stopped repping the **${guild.name}** vanity in their status, so **Vanity VC** was removed instantly. Repping it again restores it.`,
         });
+        // Phase 11: offline removal is silent (no DM, cap untouched)
+        // and the return-online re-grant must not DM either — mark
+        // it so the grant consumes the marker. An online status
+        // removal clears any stale marker (next earn is a real one).
+        if (effectiveReason === 'offline' && !disabled) {
+          markVanityOfflineRemoved(guild.id, member.id, now);
+        } else if (effectiveReason !== 'offline') {
+          clearVanityOfflineRemoved(guild.id, member.id);
+        }
         // Losing the vanity may end their FG qualification (if they are
         // not repping the tag either): revoke FG access the same way.
         // Unknown tag state never revokes (handled inside).
@@ -368,7 +392,7 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity, {
         // rides in the one revoke DM below instead of a second
         // warning DM to the same member.
         let fgResult = null;
-        if (fgEffects) {
+        if (fgEffects && effectiveReason !== 'offline') {
           fgResult = await handleFgQualificationLoss(guild, member, {
             reason: 'stopped repping the vanity',
             warnSelf: disabled || !reppingSettings(guild.id).revokeDmEnabled,
@@ -377,15 +401,45 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity, {
             return null;
           });
         }
+        let dm = false;
         if (!disabled) {
-          await sendRevokeDm(client, guild, member, {
-            kind: 'vanity', tag: config.vanity_code, reason,
-            fg: fgResult?.fg ?? null,
+          dm = await sendRevokeDm(client, guild, member, {
+            kind: 'vanity', tag: config.vanity_code, reason: effectiveReason,
+            fg: fgResult?.fg ?? null, presence, now,
           }).catch(() => false);
         }
+        return { removed: true, reason: effectiveReason, dm };
       }
     }
-    return;
+    // Offline (silent removal) -> back ONLINE without the vanity:
+    // now it is confirmed they took it off. The role is already
+    // gone; this transition DMs once (subject to the cap) and can
+    // end FG qualification, exactly like an online removal. The
+    // marker is only consumed on this confirmed transition — an
+    // offline/unknown recheck above already routed to silent.
+    if (!disabled && effectiveReason !== 'offline'
+      && consumeVanityOfflineRemoved(guild.id, member.id)) {
+      logEvent(client, guild, 'roles', {
+        title: 'Vanity removal confirmed',
+        summary: `${personLabel(member)} came back online in **${guild.name}** without the vanity in their status, confirming they took it off (Vanity VC was already removed silently while offline).`,
+      });
+      let fgResult = null;
+      if (fgEffects) {
+        fgResult = await handleFgQualificationLoss(guild, member, {
+          reason: 'stopped repping the vanity',
+          warnSelf: !reppingSettings(guild.id).revokeDmEnabled,
+        }).catch((error) => {
+          console.error('[personal-role]', { guildId: guild.id, userId: member.id, action: 'vanity-loss', outcome: 'failed', error: error.message });
+          return null;
+        });
+      }
+      const dm = await sendRevokeDm(client, guild, member, {
+        kind: 'vanity', tag: config.vanity_code, reason: effectiveReason,
+        fg: fgResult?.fg ?? null, presence, now,
+      }).catch(() => false);
+      return { removed: false, confirmedOnReturn: true, dm };
+    }
+    return { removed: false, reason: effectiveReason };
   }
   if (isRepRoleSuspended(guild.id, member.id, 'vanity_vc')) return;
   const { role, added } = await addRewardRole(guild, member, 'vanity_vc');
@@ -398,8 +452,15 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity, {
   // Same minimal thank-you + perks embed as tag adoption. Routing
   // (vanity channel -> tag announcement -> log) and the DM toggle /
   // cooldown live in repThanks.
+  const offlineReturn = consumeVanityOfflineRemoved(guild.id, member.id);
+  const cached = guild.presences?.cache?.get(member.id);
+  const staleOffline = cached
+    && classifyVanityPresence(cached, config.vanity_code) !== 'online-repping';
   await sendRepThanks(client, guild, member, {
-    kind: 'vanity', tag: config.vanity_code,
+    kind: 'vanity', tag: config.vanity_code, now,
+    // Returning from an offline-caused removal: no DM pair. A stale
+    // grant event for someone actually offline: no DM either.
+    suppressDm: offlineReturn || Boolean(staleOffline),
   }).catch((error) => {
     console.error('[vanity-reward]', { guildId: guild.id, userId: member.id, action: 'announce', outcome: 'failed', error: error.message });
   });
@@ -481,11 +542,12 @@ export async function reconcileVanityPresence(client, presence, options = {}) {
   if (!Array.isArray(presence.activities)
     || !['online', 'idle', 'dnd'].includes(presence.status)) return;
   cancelVanityOfflineRemoval(presence.guild.id, presence.member.id, options);
-  await reconcileVanityRep(
+  return reconcileVanityRep(
     client,
     presence.guild,
     presence.member,
     statusHasVanityCode(presence.activities, config.vanity_code),
+    { presence },
   );
 }
 

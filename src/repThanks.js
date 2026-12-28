@@ -9,7 +9,7 @@ import { makeEmbed } from './ui.js';
 import {
   MILESTONE_DAYS, streakDays, streakSettings, tierForMember,
 } from './streaks.js';
-import { reppingSettings } from './repping.js';
+import { claimVanityDm, reppingSettings } from './repping.js';
 
 // Rep thank-you / perks announcements (phase 5), bleed-boost style:
 // a minimal embed thanking the member by name, one short line, then a
@@ -266,6 +266,7 @@ async function sendThanksDm(member, embed) {
 export async function sendRepThanks(client, guild, member, {
   kind = 'adopted', tag = null, badgeType = null, milestone = null,
   previousTier = null, now = Date.now(), channelId = undefined,
+  suppressDm = false,
 } = {}) {
   const settings = repThanksSettings(guild.id, kind);
   if (!settings.enabled) return { sent: false, dm: false, suppressed: true, reason: 'disabled' };
@@ -298,14 +299,29 @@ export async function sendRepThanks(client, guild, member, {
       ? (repConfig?.vanity_announcement_channel_id ?? tagAnnouncementChannelId(tagConfig))
       : tagAnnouncementChannelId(tagConfig);
   const sent = await postToChannel(guild, targetChannelId, member, embed);
-  const dm = settings.dmEnabled ? await sendThanksDm(member, embed) : false;
+  // Phase 11: vanity thank-you DM shares the 1-per-window vanity DM
+  // cap with the revoke DM; suppressDm (returning from an
+  // offline-caused removal) skips the DM without consuming the cap.
+  // Tag DMs are unaffected. Announcement still posts either way.
+  let dm = false;
+  let dmSuppressed = false;
+  if (settings.dmEnabled && !suppressDm) {
+    if (kind === 'vanity'
+      && !claimVanityDm(client, guild, member, { now, source: 'thank-you' })) {
+      dmSuppressed = true;
+    } else {
+      dm = await sendThanksDm(member, embed);
+    }
+  } else if (settings.dmEnabled && suppressDm) {
+    dmSuppressed = true;
+  }
   logEvent(client, guild, 'tag', {
     title: kind === 'vanity' ? 'Vanity thank-you sent' : 'Tag-wearer thank-you sent',
     summary: `Thanked ${personLabel(member)} in **${guild.name}** (${kind})${sent ? ' in the announcement channel' : ''}${dm ? ' and by DM' : ''}.`,
     actor: member,
-    details: { kind, announced: sent, dm, tier: tier.name, perks: settings.showPerks ? perks : [] },
+    details: { kind, announced: sent, dm, dmSuppressed, tier: tier.name, perks: settings.showPerks ? perks : [] },
   });
-  return { sent, dm, suppressed: false, perks, tier };
+  return { sent, dm, dmSuppressed, suppressed: false, perks, tier };
 }
 
 // Preview embed for the config panel: sample = the admin pressing it,

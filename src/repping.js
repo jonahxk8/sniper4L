@@ -9,7 +9,8 @@
 // confirmed online presence whose custom status no longer carries
 // the code is a drop, and so is going offline/invisible (the status
 // is hidden, so they are not repping it) — after a short anti-flap
-// debounce. Offline never touches tag Rep/FG roles.
+// debounce, silently (phase 11: no offline DM, ever). Offline never
+// touches tag Rep/FG roles.
 import {
   db, getGuildSetting, getRepConfig, getTagConfig, getTagMember,
   listAllPersonalShares, listMilestoneGrants, listPersonalRoles,
@@ -37,6 +38,10 @@ export const DEFAULT_REPPING_SETTINGS = Object.freeze({
   // Phase 8: Attach Files + Embed Links on the Rep / Vanity VC roles.
   repPicLinkPermsEnabled: true,
   vanityPicLinkPermsEnabled: true,
+  // Phase 11: max 1 vanity DM per member per rolling window
+  // (status-removal revoke + thank-you DM combined). 0 = no cap.
+  // Offline removal never DMs at all and never consumes the cap.
+  vanityDmCapHours: 24,
 });
 
 const clampInt = (value, min, max, fallback) => {
@@ -62,6 +67,8 @@ export function reppingSettings(guildId) {
       DEFAULT_REPPING_SETTINGS.vanityOfflineDebounceSeconds),
     repPicLinkPermsEnabled: saved.repPicLinkPermsEnabled !== false,
     vanityPicLinkPermsEnabled: saved.vanityPicLinkPermsEnabled !== false,
+    vanityDmCapHours: clampInt(saved.vanityDmCapHours, 0, 720,
+      DEFAULT_REPPING_SETTINGS.vanityDmCapHours),
   };
 }
 
@@ -76,6 +83,7 @@ export function setReppingSettings(guildId, patch) {
     vanityOfflineDebounceSeconds: clampInt(next.vanityOfflineDebounceSeconds, 0, 300, 25),
     repPicLinkPermsEnabled: Boolean(next.repPicLinkPermsEnabled),
     vanityPicLinkPermsEnabled: Boolean(next.vanityPicLinkPermsEnabled),
+    vanityDmCapHours: clampInt(next.vanityDmCapHours, 0, 720, 24),
   });
 }
 
@@ -156,6 +164,76 @@ export function claimDmOnce(guildId, userId, kind, {
   return true;
 }
 
+// Phase 11 state machine — telling "took the vanity off while
+// online" apart from "offline without the vanity":
+//   online-repping  online/idle/dnd, vanity in status -> grant/restore
+//   online-removed  online/idle/dnd, vanity absent, confirmed
+//                   -> revoke + DM (subject to the vanity DM cap)
+//   offline         offline/invisible/no cached presence: status is
+//                   unknowable -> silent removal, no DM, no cap use;
+//                   silent restore if the status is there on return
+//   unknown         unrecognized status / activities unreadable
+//                   -> never DM on uncertainty (silent default)
+// Offline -> returns online WITHOUT vanity = online-removed (they
+// took it off; DM once, capped). Offline -> returns WITH vanity =
+// online-repping (silent restore, no DM pair).
+export function classifyVanityPresence(presence, vanityCode) {
+  if (!presence || presence.status === 'offline') return 'offline';
+  if (!['online', 'idle', 'dnd'].includes(presence.status)
+    || !Array.isArray(presence.activities)) return 'unknown';
+  return statusHasVanityCode(presence.activities, vanityCode)
+    ? 'online-repping' : 'online-removed';
+}
+
+// Phase 11: vanity DM cap — max 1 vanity DM per member per guild per
+// rolling window (default 24h), across vanity kinds combined
+// (online status-removal revoke DM + vanity thank-you DM). Persisted
+// via claimDmOnce/rep_thanks, so restarts don't reset it. Role
+// changes and logs still happen every time; only the DM is
+// suppressed, and suppression is logged DB-only. capHours 0 = no cap
+// (and no claim recorded). Offline removal never reaches here.
+export function claimVanityDm(client, guild, member, {
+  now = Date.now(), source = 'vanity',
+} = {}) {
+  const capHours = reppingSettings(guild.id).vanityDmCapHours;
+  if (!(capHours > 0)) return true;
+  if (claimDmOnce(guild.id, member.id, 'vanity-dm-cap',
+    { now, windowMs: capHours * 60 * 60_000 })) return true;
+  logEvent(client ?? guild?.client ?? null, guild, 'roles', {
+    title: 'Vanity DM suppressed',
+    summary: `Vanity DM (${source}) for ${personLabel(member)} in **${guild.name}** was skipped (max 1 vanity DM per ${capHours}h). Role changes and logs are unaffected.`,
+    actor: member, dbOnly: true,
+    details: { source, capHours },
+  });
+  return false;
+}
+
+// Phase 11: offline-caused vanity removal marker. Going offline
+// removes the role silently (no DM, cap untouched); coming back
+// online and re-earning it must not DM either (no offline/online DM
+// pair), so the next grant consumes this marker and suppresses the
+// thank-you DM. Persisted in rep_thanks like the other DM state.
+const VANITY_OFFLINE_REMOVED_KIND = 'vanity-offline-removed';
+export function markVanityOfflineRemoved(guildId, userId, now = Date.now()) {
+  db.prepare(`INSERT INTO rep_thanks (guild_id, user_id, kind, last_at, last_value, updated_at)
+    VALUES (?, ?, ?, ?, NULL, ?)
+    ON CONFLICT(guild_id, user_id, kind) DO UPDATE SET
+      last_at = excluded.last_at, updated_at = excluded.updated_at`)
+    .run(guildId, userId, VANITY_OFFLINE_REMOVED_KIND, now, now);
+}
+export function consumeVanityOfflineRemoved(guildId, userId) {
+  const row = db.prepare(
+    'SELECT last_at FROM rep_thanks WHERE guild_id = ? AND user_id = ? AND kind = ?',
+  ).get(guildId, userId, VANITY_OFFLINE_REMOVED_KIND);
+  if (!row) return false;
+  db.prepare('DELETE FROM rep_thanks WHERE guild_id = ? AND user_id = ? AND kind = ?')
+    .run(guildId, userId, VANITY_OFFLINE_REMOVED_KIND);
+  return true;
+}
+export function clearVanityOfflineRemoved(guildId, userId) {
+  consumeVanityOfflineRemoved(guildId, userId);
+}
+
 // Pure: deduped, non-empty perk lines.
 export function cleanPerksLost(perksLost = []) {
   return [...new Set((perksLost ?? [])
@@ -195,22 +273,33 @@ export function minimalDmSummary({ line, perksLost = [], restoreLine = null } = 
 // instead of a second warning DM.
 export async function sendRevokeDm(client, guild, member, {
   kind = 'tag', tag = null, reason = null, perksLost = null, fg = null,
-  now = Date.now(),
+  now = Date.now(), presence = null,
 } = {}) {
+  // Phase 11 (Jiah): offline vanity removal sends NO DM, ever, and
+  // does not consume the vanity DM cap. Role removal + log already
+  // happened in the caller.
+  if (kind === 'vanity' && reason === 'offline') return false;
+  if (kind === 'vanity') {
+    // Presence re-checked at DM decision time, not just event time:
+    // the cached presence wins over a stale event snapshot, and
+    // anything but a confirmed online removal (offline, unknown, or
+    // actually repping again) defaults to silent — never DM on
+    // uncertainty, never consume the cap.
+    const current = guild.presences?.cache?.get(member.id) ?? presence;
+    const code = tag ?? getRepConfig(guild.id)?.vanity_code;
+    if (classifyVanityPresence(current, code) !== 'online-removed') return false;
+  }
   const settings = reppingSettings(guild.id);
   if (!settings.revokeDmEnabled || !member) return false;
   if (!claimDmOnce(guild.id, member.id, `revoke-${kind}`, { now })) return false;
-  const offline = kind === 'vanity' && reason === 'offline';
-  const title = offline
-    ? 'Vanity VC removed'
-    : kind === 'vanity'
-      ? 'You stopped repping the vanity'
-      : 'You stopped repping the tag';
-  const line = offline
-    ? `You went offline in **${guild.name}**, so you are not repping the vanity right now.`
-    : kind === 'vanity'
-      ? `You took **/${tag ?? 'the vanity'}** out of your status in **${guild.name}**.`
-      : `You dropped the **${guild.name}** tag.`;
+  if (kind === 'vanity'
+    && !claimVanityDm(client, guild, member, { now, source: 'revoke' })) return false;
+  const title = kind === 'vanity'
+    ? 'You stopped repping the vanity'
+    : 'You stopped repping the tag';
+  const line = kind === 'vanity'
+    ? `You took **/${tag ?? 'the vanity'}** out of your status in **${guild.name}**.`
+    : `You dropped the **${guild.name}** tag.`;
   let perks = perksLost;
   if (!perks) {
     perks = [];
@@ -223,11 +312,9 @@ export async function sendRevokeDm(client, guild, member, {
   }
   const fgLine = fgPerkLine(fg);
   if (fgLine) perks = [...perks, fgLine];
-  const restoreLine = offline
-    ? 'Come back online with the vanity in your status to get it back.'
-    : kind === 'vanity'
-      ? `Put **/${tag ?? 'the vanity'}** back in your status to get your perks back.`
-      : 'Re-add the tag to get your perks back.';
+  const restoreLine = kind === 'vanity'
+    ? `Put **/${tag ?? 'the vanity'}** back in your status to get your perks back.`
+    : 'Re-add the tag to get your perks back.';
   return sendBleedDm(client, member.user ?? member, guild, {
     title,
     alert: true,

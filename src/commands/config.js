@@ -220,7 +220,7 @@ function voiceView(client, guild, userId) {
       { name: 'Vanity VC', on: Boolean(rep.vanity_vc_enabled), subtext: `${roleMention(guild, rep.vanity_vc_role_id)} · code: ${rep.vanity_code ? `/${rep.vanity_code}` : 'not set'}` },
       { name: 'Abuse Guard', on: Boolean(rep.abuse_guard_enabled), subtext: `${rep.abuse_threshold} actions per ${rep.abuse_window_minutes}m` },
       { name: 'Vanity Thank-You', on: thanks.enabled, subtext: 'Separate thanks + voice-perm perks for vanity-status reppers' },
-      { name: 'Vanity Thank-You DM', on: thanks.dmEnabled, subtext: 'Also DM the vanity thank-you' },
+      { name: 'Vanity Thank-You DM', on: thanks.dmEnabled, subtext: `Also DM the vanity thank-you · vanity DMs max 1 per ${repping.vanityDmCapHours}h${repping.vanityDmCapHours ? '' : ' (cap off)'}; offline removal never DMs` },
       { name: 'Vanity Show Perks', on: thanks.showPerks, subtext: 'List vanity perks in the thank-you' },
       { name: 'Remove Vanity When Offline', on: repping.vanityOfflineRemoveEnabled, subtext: `Offline/invisible = not repping; removed after ${repping.vanityOfflineDebounceSeconds}s, restored on return` },
       { name: 'Vanity Pic/Link Perms', on: repping.vanityPicLinkPermsEnabled, subtext: 'Vanity VC role gets Attach Files + Embed Links (pic + link)' },
@@ -241,12 +241,14 @@ function voiceView(client, guild, userId) {
       { label: 'Remove Vanity When Offline', value: 'toggle-vanity-offline' },
       { label: 'Vanity Offline Debounce', value: 'vanity-offline-debounce' },
       { label: 'Vanity Pic/Link Perms', value: 'toggle-vanity-pic-link' },
+      { label: 'Vanity DM Cap', value: 'vanity-dm-cap' },
     ] },
     rows: [
       row('Roles', 'Create or repair Top 10 VC, Vanity VC, and Rep roles', editButton(cid(guild.id, userId, 'voice', 'setup'), 'Create/repair')),
       row(`Vanity Code: ${rep.vanity_code ? `/${rep.vanity_code}` : 'Not set'}`, 'Members put this in their Custom Status', editButton(cid(guild.id, userId, 'voice', 'vanity-code'), '✎ Edit')),
       row(`Vanity Thank-You Cooldown: ${thanks.cooldownHours}h`, 'No repeat vanity thank-you per member inside this window (0 = off); tag has its own', editButton(cid(guild.id, userId, 'voice', 'vanity-thanks-cooldown'), '✎ Edit')),
       row('Preview Vanity Thank-You', 'See the exact vanity embed with your live perks', viewButton(cid(guild.id, userId, 'voice', 'vanity-thanks-preview'), 'Preview')),
+      row(`Vanity DM Cap: ${repping.vanityDmCapHours ? `1 per ${repping.vanityDmCapHours}h` : 'Off'}`, 'Max 1 vanity DM per member in this window (revoke + thank-you combined); offline removal never DMs', editButton(cid(guild.id, userId, 'voice', 'vanity-dm-cap'), '✎ Edit')),
       row(`Remove Vanity When Offline: ${repping.vanityOfflineRemoveEnabled ? 'On' : 'Off'} · ${repping.vanityOfflineDebounceSeconds}s debounce`, 'Going offline/invisible removes Vanity VC; coming back online with the vanity in status restores it. Tag/FG roles are never touched by going offline.', editButton(cid(guild.id, userId, 'voice', 'vanity-offline-debounce'), '✎ Edit')),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'voice'),
@@ -677,6 +679,10 @@ export async function handleConfigComponent(interaction, client) {
       return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-offline-debounce', 'Vanity offline debounce', [
         { id: 'seconds', label: 'Seconds offline before Vanity VC drops (0-300)', max: 3, value: String(reppingSettings(guild.id).vanityOfflineDebounceSeconds) },
       ]));
+    } else if (action === 'vanity-dm-cap') {
+      return interaction.showModal(modal(guild.id, userId, 'voice', 'vanity-dm-cap', 'Vanity DM cap', [
+        { id: 'hours', label: 'Hours per vanity DM cap (0-720, 0 = no cap)', max: 3, value: String(reppingSettings(guild.id).vanityDmCapHours) },
+      ]));
     } else if (action === 'toggle-vanity-thanks') setRepThanksSettings(guild.id, { enabled: !repThanksSettings(guild.id, 'vanity').enabled }, 'vanity');
     else if (action === 'toggle-vanity-thanks-dm') setRepThanksSettings(guild.id, { dmEnabled: !repThanksSettings(guild.id, 'vanity').dmEnabled }, 'vanity');
     else if (action === 'toggle-vanity-thanks-perks') setRepThanksSettings(guild.id, { showPerks: !repThanksSettings(guild.id, 'vanity').showPerks }, 'vanity');
@@ -844,6 +850,12 @@ export async function handleConfigModal(interaction, client) {
       throw new BotError('BAD_INPUT', 'Debounce must be 0-300 seconds.');
     }
     setReppingSettings(guild.id, { vanityOfflineDebounceSeconds: seconds });
+  } else if (category === 'voice' && action === 'vanity-dm-cap') {
+    const hours = Number(value('hours'));
+    if (!Number.isInteger(hours) || hours < 0 || hours > 720) {
+      throw new BotError('BAD_INPUT', 'Vanity DM cap must be 0-720 hours (0 turns the cap off).');
+    }
+    setReppingSettings(guild.id, { vanityDmCapHours: hours });
   } else if (category === 'voice' && action === 'vanity-message') {
     upsertRepConfig(guild.id, { vanity_message: value('message') || null });
   } else if (category === 'tag' && action === 'message') {

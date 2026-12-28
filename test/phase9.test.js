@@ -216,6 +216,9 @@ test('vanity drop: one minimal DM with voice/pic-link perks + FG deadline', asyn
   // qualification and starts grace.
   database.db.prepare(`UPDATE guild_tag_member SET wearing_state='removed',
     wearing_since=NULL WHERE guild_id=? AND user_id=?`).run(guild.id, owner.id);
+  guild.presences.cache.set(owner.id, {
+    guild, member: owner, status: 'online', activities: [{ type: 4, state: 'hello' }],
+  });
   await repRewards.reconcileVanityRep(null, guild, owner, false, {});
   assert.ok(!owner.roles.cache.has(vanityRole.id));
   assert.equal(owner.dms.length, 1, 'one combined DM, no separate FG warning');
@@ -229,7 +232,7 @@ test('vanity drop: one minimal DM with voice/pic-link perks + FG deadline', asyn
   assert.ok(!dm.includes('**Server**') && !dm.includes('-#'), 'minimal');
 });
 
-test('offline vanity DM: minimal, perks lost, deduped', async () => {
+test('offline vanity removal: silent, no DM, cap untouched (phase 11)', async () => {
   const guild = fakeGuild('guild-p9-offline');
   const member = fakeMember(guild, 'u-m', 'm');
   const vanityRole = fakeRole(guild, 'Vanity VC', 20);
@@ -237,17 +240,22 @@ test('offline vanity DM: minimal, perks lost, deduped', async () => {
     vanity_vc_enabled: 1, vanity_code: 'uhh', vanity_vc_role_id: vanityRole.id,
   });
   const now = Date.now();
+  guild.presences.cache.set(member.id, {
+    guild, member, status: 'offline', activities: [],
+  });
   assert.equal(await repping.sendRevokeDm(null, guild, member,
-    { kind: 'vanity', tag: 'uhh', reason: 'offline', now }), true);
+    { kind: 'vanity', tag: 'uhh', reason: 'offline', now }), false);
+  assert.equal(member.dms.length, 0, 'offline never DMs');
+  // Cap untouched: a confirmed online removal right after still DMs.
+  guild.presences.cache.set(member.id, {
+    guild, member, status: 'online', activities: [{ type: 4, state: 'hello' }],
+  });
   assert.equal(await repping.sendRevokeDm(null, guild, member,
-    { kind: 'vanity', tag: 'uhh', reason: 'offline', now: now + 5000 }), false);
+    { kind: 'vanity', tag: 'uhh', now: now + 5000 }), true);
   assert.equal(member.dms.length, 1);
-  const dm = member.dms[0];
-  assert.ok(dm.includes('Vanity VC removed'));
-  assert.ok(dm.includes('went offline'));
-  assert.ok(dm.includes('voice perms (mute/deafen) + pic/link perms'));
-  assert.ok(dm.includes('Come back online'));
-  assert.ok(!dm.includes('**Server**') && !dm.includes('-#'));
+  assert.ok(member.dms[0].includes('You stopped repping the vanity'));
+  assert.ok(member.dms[0].includes('voice perms (mute/deafen) + pic/link perms'));
+  assert.ok(!member.dms[0].includes('**Server**') && !member.dms[0].includes('-#'));
 });
 
 test('FG warning/dropped/safe DMs: minimal + deduped per deadline', async () => {

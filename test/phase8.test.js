@@ -155,11 +155,12 @@ test('offline revokes Vanity VC after debounce; online with status restores', as
   assert.ok(member.roles.cache.has(vanityRole.id), 'kept during debounce');
   await timers.fireAll();
   assert.ok(!member.roles.cache.has(vanityRole.id), 'removed once debounce elapsed offline');
-  assert.ok(member.dms.some((d) => d.includes('went offline')), 'offline revoke DM');
-  // Back online with the vanity still in status: re-granted.
+  assert.equal(member.dms.length, 0, 'offline removal never DMs (phase 11)');
+  // Back online with the vanity still in status: re-granted silently.
   guild.presences.cache.set(member.id, presence('online', 'rep /uhh'));
   await repRewards.reconcileVanityPresence(null, presence('online', 'rep /uhh'), timers);
   assert.ok(member.roles.cache.has(vanityRole.id), 'restored on return');
+  assert.equal(member.dms.length, 0, 'no offline/online DM pair');
   // Offline again, then back online WITHOUT the vanity: stays removed.
   guild.presences.cache.set(member.id, presence('offline', null));
   await repRewards.reconcileVanityPresence(null, presence('offline', null), timers);
