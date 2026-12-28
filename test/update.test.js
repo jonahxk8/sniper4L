@@ -82,7 +82,7 @@ test('config panels are invoker-owned and cover every category', () => {
   assert.equal(ownsConfigPanel('cfg-modal:g1:u1:icon:interval', 'g1', 'u1'), true);
   assert.deepEqual(parsePanelCustomId('cfg:g1:u1:voice:setup', 'cfg'),
     { guildId: 'g1', userId: 'u1', category: 'voice', action: 'setup' });
-  assert.deepEqual(CATEGORIES.map((c) => c.value), ['tag', 'rep', 'voice', 'guard', 'icon', 'jarvis', 'logs']);
+  assert.deepEqual(CATEGORIES.map((c) => c.value), ['tag', 'rep', 'voice', 'guard', 'icon', 'logs']);
 });
 
 test('personal role config and shares are isolated by guild', () => {

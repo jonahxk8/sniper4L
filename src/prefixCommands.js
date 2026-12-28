@@ -28,11 +28,6 @@ import { protectResultText } from './commands/protect.js';
 import {
   attachBlacklistExpiry, blacklistListPayload,
 } from './commands/blacklist.js';
-import {
-  handleJarvisAsk, jarvisEmbed, jarvisEnabled, jarvisWakeWordEnabled,
-  parseWakeWord,
-} from './jarvis.js';
-import { JARVIS_DISABLED_TEXT } from './commands/jarvis.js';
 
 export const PREFIX = ',';
 
@@ -81,11 +76,6 @@ export function parsePrefixCommand(content) {
     const rest = (match[3] ?? '').trim();
     return { command, sub, rest, args: rest ? rest.split(/\s+/) : [] };
   }
-  if (command === 'jarvis') {
-    // ,jarvis <ask in plain words> — the whole rest is the ask.
-    const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
-    return { command: 'jarvis', sub: null, rest, args: rest ? rest.split(/\s+/) : [] };
-  }
   if (command === 'guard') {
     // ,guard @role toggles role protection. NOT ,protect: Greed owns
     // ,protect (and ,setup), so those names are never parsed here.
@@ -127,40 +117,10 @@ function resolveRoleArg(guild, text) {
   return null;
 }
 
-// Wake word (phase 13.1): "rnk weather in Visalia" / "jarvis joke"
-// in a normal message — no prefix. Silent when the module or the
-// wake word is off (never spam a disabled notice on a name-drop),
-// bots/webhooks never trigger, the user's message is left alone,
-// and the reply follows prefix auto-delete hygiene.
-export async function handleWakeWordMessage(message, client) {
-  if (!message.guild || message.author?.bot || message.webhookId) return false;
-  const parsed = parseWakeWord(message.content);
-  if (!parsed) return false;
-  const guild = message.guild;
-  const member = message.member;
-  if (!member) return false;
-  if (!jarvisEnabled(guild.id) || !jarvisWakeWordEnabled(guild.id)) return false;
-  // Only where the bot can actually reply with an embed.
-  const me = guild.members?.me ?? null;
-  const perms = me && typeof message.channel?.permissionsFor === 'function'
-    ? message.channel.permissionsFor(me) : null;
-  if (perms && typeof perms.has === 'function'
-    && !(perms.has('SendMessages') && perms.has('EmbedLinks'))) return false;
-  const { spec } = await handleJarvisAsk(parsed.ask || 'help', {
-    guildId: guild.id, userId: member.id, channelId: message.channelId,
-    guild, client,
-  });
-  const sent = await message.channel.send({
-    embeds: [jarvisEmbed(spec)], allowedMentions: { parse: [] },
-  });
-  schedulePrefixDelete(sent, PREFIX_REPLY_DELETE_MS);
-  return true;
-}
-
 export async function handlePrefixMessage(message, client) {
   if (!message.guild || message.author?.bot) return false;
   const parsed = parsePrefixCommand(message.content);
-  if (!parsed) return handleWakeWordMessage(message, client);
+  if (!parsed) return false;
   const guild = message.guild;
   const member = message.member;
   if (!member) return false;
@@ -182,21 +142,6 @@ export async function handlePrefixMessage(message, client) {
       return true;
     }
     const { sub, rest, args } = parsed;
-    if (parsed.command === 'jarvis') {
-      // Everyone may use Jarvis; only the /config module toggle gates
-      // it. Public reply, auto-deleted by send() like other prefix
-      // replies. Bare ,jarvis shows the capability list.
-      if (!jarvisEnabled(guild.id)) {
-        await send({ embeds: [messageEmbed(JARVIS_DISABLED_TEXT)] });
-        return true;
-      }
-      const { spec } = await handleJarvisAsk(rest || 'help', {
-        guildId: guild.id, userId: member.id, channelId: message.channelId,
-        guild, client,
-      });
-      await send({ embeds: [jarvisEmbed(spec)] });
-      return true;
-    }
     if (parsed.command === 'guard' || parsed.command === 'blacklist') {
       // Admin commands: gate first, so unauthorized use is silently
       // ignored even with malformed arguments.

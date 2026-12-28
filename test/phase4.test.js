@@ -139,7 +139,6 @@ test('help visibility per persona', () => {
   const plain = visibleKeys(PERSONAS.plain);
   assert.deepEqual(plain.sort(), [
     'fg me', 'fg top', 'fg view', 'help', 'tag leaderboard', 'tag status',
-    'jarvis ask', 'jarvis todo', 'jarvis remind', 'jarvis persona', 'jarvis help',
   ].sort());
 
   const tag = visibleKeys(PERSONAS.tagWearer);
@@ -200,14 +199,13 @@ test('help visibility per persona', () => {
 test('main page: categories, counts, no-FG note; category pagination', () => {
   const main = resolveHelpTopic(null, PERSONAS.plain, 'slash').page;
   assert.equal(main.title, 'Help');
-  assert.deepEqual(main.fields.map((f) => f.name), ['FG', 'Tag', 'Jarvis']);
+  assert.deepEqual(main.fields.map((f) => f.name), ['FG', 'Tag']);
   assert.ok(main.fields[0].value.includes("You don't have an FG role yet"));
   assert.ok(main.fields[0].value.includes('wear the server tag'.toLowerCase())
     || main.fields[0].value.includes('Wear the server tag'));
   assert.ok(main.fields[0].value.includes('3 commands'));
   assert.ok(main.fields[1].value.includes('2 commands'));
-  assert.ok(main.fields[2].value.includes('5 commands'));
-  assert.deepEqual(main.buttons.map((b) => b.label), ['FG', 'Tag', 'Jarvis']);
+  assert.deepEqual(main.buttons.map((b) => b.label), ['FG', 'Tag']);
 
   const fgPage = resolveHelpTopic('fg', PERSONAS.plain, 'slash').page;
   assert.equal(fgPage.title, 'Help - FG');
@@ -274,7 +272,7 @@ test('syntax-form isolation: slash help vs prefix help', () => {
   assert.equal(resolveHelpTopic('fg board emotes', whitelisted, 'prefix').kind, 'error');
   assert.equal(resolveHelpTopic('fg repair', whitelisted, 'prefix').kind, 'error');
   const prefixMain = resolveHelpTopic(null, whitelisted, 'prefix').page;
-  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG', 'Guard', 'Blacklist', 'Jarvis', 'Roles']);
+  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG', 'Guard', 'Blacklist', 'Roles']);
   const prefixCreate = resolveHelpTopic('fg create', PERSONAS.tagWearer, 'prefix').page;
   assert.ok(prefixCreate.fields[0].value.includes(',fg create'));
   assert.ok(!prefixCreate.fields[0].value.includes('/fg'));
@@ -303,7 +301,6 @@ test('catalogue covers every real command exactly once', () => {
     'config', 'setup', 'doctor', 'logs view',
     'backup create', 'backup list', 'backup restore', 'backup export',
     'backup import', 'help', 'roles deleted', 'roles restore',
-    'jarvis ask', 'jarvis todo', 'jarvis remind', 'jarvis persona', 'jarvis help',
   ];
   assert.deepEqual([...keys].sort(), [...expected].sort());
   for (const category of HELP_CATEGORIES) {
@@ -312,11 +309,8 @@ test('catalogue covers every real command exactly once', () => {
       assert.ok(entry.purpose.length > 3, entry.key);
       assert.ok(entry.example.startsWith('/'), entry.key);
       if (entry.prefix) {
-        // Jarvis entries lead with the rnk wake word (no prefix);
-        // everything else is a ,command.
-        const wake = entry.key.startsWith('jarvis ');
-        assert.ok(entry.prefix.startsWith(wake ? 'rnk ' : ','), entry.key);
-        assert.ok(entry.examplePrefix.startsWith(wake ? 'rnk ' : ','), entry.key);
+        assert.ok(entry.prefix.startsWith(','), entry.key);
+        assert.ok(entry.examplePrefix.startsWith(','), entry.key);
       }
     }
   }

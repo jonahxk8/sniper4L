@@ -24,7 +24,7 @@ export const data = new SlashCommandBuilder()
   .setDescription('Show the commands you can use, or help for one command')
   .addStringOption((option) => option
     .setName('topic')
-    .setDescription('A category (fg, tag, voice, guard, icon, jarvis, admin) or a command (fg create)')
+    .setDescription('A category (fg, tag, voice, guard, icon, admin) or a command (fg create)')
     .setMaxLength(60));
 
 // help:<guildId>:<userId>:<mode>:<target>
