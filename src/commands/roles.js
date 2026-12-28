@@ -1,6 +1,6 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { checkGate } from '../capabilities.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { bleedEmbed, personLabel } from '../bleed.js';
 import {
   deletedRoleSettings, listDeletedRoles, restoreDeletedRole,
@@ -57,8 +57,8 @@ export function deletedRolesEmbed(client, guild, page = 1) {
 function assertWhitelisted(interaction) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   if (checkGate(interaction, 'whitelisted') !== null) {
-    throw new BotError('MISSING_PERMISSION',
-      'Only the server owner, the configured bot owner, or a whitelisted member can use /roles.');
+    throw new AuthorizationError(
+      'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can use /roles.');
   }
 }
 

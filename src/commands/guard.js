@@ -19,6 +19,7 @@ import {
   removeGuardTrustedBot,
   setGuardSettings,
 } from '../vanityGuard.js';
+import { protectedGuardStatus } from '../protectedRoles.js';
 
 export const data = new SlashCommandBuilder()
   .setName('guard')
@@ -58,10 +59,11 @@ export const data = new SlashCommandBuilder()
         .setDescription('@mention, username, display name, or user ID of the bot/app').setRequired(true)))
     .addSubcommand((sub) => sub.setName('list').setDescription('Show trusted bots/apps')));
 
-// Phase 4 gates: /guard status is whitelisted (server owner, OWNER_ID,
-// allowlist, trusted roles); every other guard command stays owner-only
-// (server owner or OWNER_ID), preserving the stricter pre-phase-4 gate
-// that used to be OWNER_ID-only. Manage Server alone grants nothing.
+// Gates: /guard status is whitelisted (server owner, OWNER_ID, staff
+// admins, allowlist, trusted roles); every other guard command is
+// owner-gate (server owner, OWNER_ID, or staff admin — phase 12).
+// Manage Server / Discord Administrator alone grants nothing.
+// Unauthorized use is silently ignored (AuthorizationError).
 function assertGuardPermissions(interaction, requireSetup = false) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command can only be used in a server.');
   const group = interaction.options.getSubcommandGroup(false);
@@ -123,6 +125,7 @@ function exemptionsField(guild) {
     `Ignored categories: ${channels(settings.ignoredCategories)}`,
     `Ignored roles: ${roles(settings.ignoredRoles)}`,
     `Trusted roles: ${roles(settings.trustedRoles)}`,
+    `Staff admin roles: ${roles(settings.staffAdminRoles)}`,
     `Log unguarded actions: ${settings.logUnguarded ? 'On (DB only)' : 'Off'}`,
   ].join('\n').slice(0, 1024);
 }
@@ -130,7 +133,7 @@ function exemptionsField(guild) {
 function panicText(guildId) {
   const settings = guardSettings(guildId);
   return isPanicActive(guildId)
-    ? `Active until <t:${Math.floor(settings.panicUntil / 1000)}:F> — allowlist, trusted bots/roles, and dry-run are suspended. End it with \`/guard panic-off\`.`
+    ? `Active until <t:${Math.floor(settings.panicUntil / 1000)}:F> — allowlist, trusted bots/roles, staff admins, and dry-run are suspended; only the server owner, the configured bot owner, and this bot pass. End it with \`/guard panic-off\`.`
     : 'Off';
 }
 
@@ -296,30 +299,56 @@ export async function execute(interaction, client) {
     }));
   }
 
-  // status
+  // status: both guard layers. The protected-role layer works even
+  // without an antinuke baseline, so status never hard-fails on a
+  // missing /guard setup.
   const config = getGuardConfig(guildId);
-  if (!config) {
-    throw new BotError('NOT_FOUND', 'Guard is not configured. Run /guard setup to create a server-specific baseline.');
-  }
   await interaction.deferReply({ ephemeral: true });
   const settings = guardSettings(guildId);
+  const protectedStatus = protectedGuardStatus(guild);
+  const roleList = (roles) => (roles.length
+    ? roles.map((role) => (role.exists ? `<@&${role.id}>` : `\`${role.id}\` (deleted)`)).join(' ')
+    : 'None yet. Protect one with /protect @role (prefix: ,guard @role).');
+  const staffList = protectedStatus.staffAdminRoles.length
+    ? protectedStatus.staffAdminRoles
+      .map((id) => (guild.roles.cache.has(id) ? `<@&${id}>` : `\`${id}\``)).join(' ')
+    : 'None. Pick staff admin roles in /config → Guard.';
+  const offenderList = protectedStatus.repeatOffenders.length
+    ? (await Promise.all(protectedStatus.repeatOffenders.slice(0, 10).map(async (offender) =>
+      `${await labelForId(client, guild, offender.userId)} — ${offender.count} unauthorized assignments`))).join('\n')
+    : 'None at 3+ unauthorized assignments.';
   return editReply(bleedEmbed(client, {
     title: 'Guard status',
     alert: isPanicActive(guildId) || settings.dryRun,
-    summary: config.enabled
-      ? `Automatic restoration is enabled in **${guild.name}**.`
-      : `Automatic restoration is disabled in **${guild.name}**. Run \`/guard setup\` to enable it.`,
+    summary: !config
+      ? `Antinuke baseline is not set up in **${guild.name}** yet (owner: /guard setup). Protected roles below are still enforced.`
+      : config.enabled
+        ? `Automatic restoration is enabled in **${guild.name}**, and protected roles are enforced.`
+        : `Automatic restoration is disabled in **${guild.name}** (run \`/guard setup\` to enable it). Protected roles below are still enforced.`,
     fields: [
-      { name: 'Server name', value: config.server_name ?? 'Not saved', inline: true },
-      { name: 'Vanity URL', value: config.vanity_code ? `discord.gg/${config.vanity_code}` : 'None saved', inline: true },
-      { name: 'Channels/categories', value: String(config.channel_snapshot.channels.length), inline: true },
-      { name: 'Modules', value: modulesField(guildId), inline: false },
-      { name: 'Preset / exemptions', value: exemptionsField(guild), inline: false },
+      { name: 'Protected roles', value: roleList(protectedStatus.protectedRoles).slice(0, 1024), inline: false },
+      { name: 'Blacklist', value: `${protectedStatus.blacklistCount} entr${protectedStatus.blacklistCount === 1 ? 'y' : 'ies'} — see /blacklist list`, inline: true },
+      { name: 'Staff admin roles', value: staffList.slice(0, 1024), inline: false },
+      { name: 'Repeat offenders (3+)', value: offenderList.slice(0, 1024), inline: false },
+      ...(protectedStatus.hierarchyWarnings.length
+        ? [{
+          name: 'Hierarchy warnings',
+          value: protectedStatus.hierarchyWarnings.join('\n').slice(0, 1024),
+          inline: false,
+        }]
+        : []),
+      ...(config ? [
+        { name: 'Server name', value: config.server_name ?? 'Not saved', inline: true },
+        { name: 'Vanity URL', value: config.vanity_code ? `discord.gg/${config.vanity_code}` : 'None saved', inline: true },
+        { name: 'Channels/categories', value: String(config.channel_snapshot.channels.length), inline: true },
+        { name: 'Modules', value: modulesField(guildId), inline: false },
+        { name: 'Preset / exemptions', value: exemptionsField(guild), inline: false },
+      ] : []),
       { name: 'Dry run', value: dryRunText(guildId), inline: false },
       { name: 'Panic lockdown', value: panicText(guildId), inline: false },
       {
         name: 'Allowlisted people',
-        value: await nameList(client, guild, config.allowlist, 'No additional people are allowed.'),
+        value: await nameList(client, guild, config?.allowlist ?? [], 'No additional people are allowed.'),
         inline: false,
       },
       {
@@ -329,7 +358,7 @@ export async function execute(interaction, client) {
       },
       {
         name: 'Limits',
-        value: 'Deleted message history, original IDs, managed/integration roles, and webhook tokens cannot be restored; those are reported to the owner. Unverified changes are reverted automatically. A module that is off is not reverted and sends no alerts for that category.',
+        value: 'Deleted message history, original IDs, managed/integration roles, and webhook tokens cannot be restored; those are reported to the owner. Unverified changes and unverified protected-role grants are reverted automatically. A module that is off is not reverted and sends no alerts for that category.',
         inline: false,
       },
     ],

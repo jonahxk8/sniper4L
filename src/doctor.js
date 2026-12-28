@@ -4,9 +4,11 @@ import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
 import { bleedEmbed } from './bleed.js';
 import {
   databaseFilePath, flushDatabase, getGuardConfig, getIconConfig,
-  getPersonalRoleConfig, getRepConfig, getTagConfig, listIconImages,
+  getLogWebhookCache, getPersonalRoleConfig, getRepConfig, getTagConfig,
+  listIconImages,
 } from './database.js';
-import { logEvent, logSettings } from './logs.js';
+import { protectedGuardStatus } from './protectedRoles.js';
+import { logEvent, logSettings, logWebhookName } from './logs.js';
 import { dataDirPath, storageReport } from './store.js';
 import { guardSettings } from './vanityGuard.js';
 import { trackingHealth } from './fgActivity.js';
@@ -319,6 +321,57 @@ function deletedRoleCacheCheck(input) {
     + `FG auto-restore on re-rep is ${cache.autoRestoreFg ? 'on' : 'off'}. Restore with /roles restore <id>.`);
 }
 
+function protectedRolesCheck(input) {
+  const status = input.protectedRoles;
+  if (!status) {
+    return check('Protected roles', 'warn',
+      'Protected-role guard was not checked.',
+      'Run /doctor again; manage it with /protect @role and /guard status.');
+  }
+  const detail = `${status.protectedCount} protected role(s), `
+    + `${status.blacklistCount} blacklist entr${status.blacklistCount === 1 ? 'y' : 'ies'}, `
+    + `${status.staffAdminCount} staff admin role(s), `
+    + `${status.repeatOffenders} repeat offender(s) at 3+. `
+    + 'Only the server owner, staff admins, whitelisted members, and trusted bots may assign protected roles; '
+    + 'unverified grants are removed (fail closed).';
+  if (status.warnings?.length) {
+    return check('Protected roles', 'fail',
+      `${detail} Problems: ${status.warnings.join(' ')}`,
+      'Move the bot\'s highest role above protected/FG roles and grant Manage Roles + View Audit Log, then run /doctor again.');
+  }
+  if (!status.protectedCount) {
+    return check('Protected roles', 'warn',
+      `${detail} No roles are protected yet.`,
+      'Protect staff/pic-style roles with /protect @role (prefix ,guard @role).');
+  }
+  return check('Protected roles', 'pass', detail);
+}
+
+function logWebhookCheck(input) {
+  const webhook = input.logWebhook;
+  if (!webhook) {
+    return check('Log webhook', 'warn', 'Log webhook was not checked.',
+      'Run /doctor again; set a log channel in /config > Logs.');
+  }
+  if (!webhook.channelId) {
+    return check('Log webhook', 'warn',
+      'No log channel is set, so guard alerts have nowhere to post.',
+      'Pick a log channel in /setup or /config > Logs.');
+  }
+  if (webhook.cached) {
+    return check('Log webhook', 'pass',
+      `Guard alerts post through the "${webhook.name}" webhook in <#${webhook.channelId}>.`);
+  }
+  if (webhook.canManage === false) {
+    return check('Log webhook', 'warn',
+      `The bot lacks Manage Webhooks, so logs post as normal bot messages in <#${webhook.channelId}> instead of through a "${webhook.name}" webhook.`,
+      'Grant the bot Manage Webhooks; the webhook is created automatically on the next log post.');
+  }
+  return check('Log webhook', 'warn',
+    `No "${webhook.name}" webhook is cached yet for <#${webhook.channelId}>; it is created automatically on the next log post.`,
+    'Trigger any log event (or run /guard status) and check the log channel.');
+}
+
 function messageContentCheck() {
   // Honest limit: a bot cannot read its own privileged-intent approval
   // state from inside Discord. Prefix commands receiving message text is
@@ -340,6 +393,8 @@ export function evaluateDoctorChecks(input = {}) {
     iconFilesCheck(safe),
     guardBaselineCheck(safe),
     guardScopeCheck(safe),
+    protectedRolesCheck(safe),
+    logWebhookCheck(safe),
     trackingCheck(safe),
     reppingCheck(safe),
     picLinkPermsCheck(safe),
@@ -585,6 +640,30 @@ export async function runDoctor(client, guild) {
     })(),
     deletedRoleCache: (() => {
       try { return deletedRoleCacheHealth(guild.id); } catch { return null; }
+    })(),
+    protectedRoles: (() => {
+      try {
+        const status = protectedGuardStatus(guild);
+        return {
+          protectedCount: status.protectedRoles.length,
+          blacklistCount: status.blacklistCount,
+          staffAdminCount: status.staffAdminRoles.length,
+          repeatOffenders: status.repeatOffenders.length,
+          warnings: status.hierarchyWarnings,
+        };
+      } catch { return null; }
+    })(),
+    logWebhook: (() => {
+      try {
+        const cached = getLogWebhookCache(guild.id);
+        return {
+          channelId: logs.channelId,
+          name: logWebhookName(client, guild),
+          cached: Boolean(cached && cached.channel_id === logs.channelId),
+          canManage: me?.permissions
+            ? me.permissions.has(PermissionFlagsBits.ManageWebhooks) : null,
+        };
+      } catch { return null; }
     })(),
     tracking: (() => {
       try {

@@ -25,7 +25,10 @@ import {
   applyTop10VoicePermissions, applyVanityVoicePermissions, ensurePicLinkPerms,
   reconcileCachedVanityPresences, reconcileVanityPresence,
 } from './repRewards.js';
-import { recordAuditEntry } from './vanityGuard.js';
+import { recordAuditEntry } from './auditLog.js';
+import {
+  handleProtectedAuditEntry, handleProtectedMemberUpdate, sweepMissedProtectedGrants,
+} from './protectedRoles.js';
 import { startBackupService } from './backups.js';
 import { startCleanupService } from './cleanup.js';
 import { startStreakService } from './streaks.js';
@@ -119,6 +122,13 @@ client.once(Events.ClientReady, async (c) => {
       console.error('[vanity-guard]', { guildId: guild.id, action: 'startup-channel-fetch', outcome: 'failed', error: error.message });
     });
   }
+  // Protected-role layer is independent of the antinuke baseline:
+  // sweep grants made while the bot was down in every guild.
+  for (const guild of client.guilds.cache.values()) {
+    await sweepMissedProtectedGrants(client, guild).catch((error) => {
+      console.error('[protected-guard]', { guildId: guild.id, action: 'startup-sweep', outcome: 'failed', error: error.message });
+    });
+  }
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -126,7 +136,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isChatInputCommand()) {
       const command = client.commands.get(interaction.commandName);
       if (!command) return;
-      const ADMIN_COMMANDS = ['config', 'setup', 'doctor', 'backup', 'guard', 'icon', 'rep', 'logs'];
+      await command.execute(interaction, client);
+      // Logged only after success: unauthorized admin use is silently
+      // ignored (no reply, no log-channel post — see src/errors.js).
+      const ADMIN_COMMANDS = ['config', 'setup', 'doctor', 'backup', 'guard', 'icon', 'rep', 'logs', 'protect', 'blacklist'];
       if (interaction.guild && ADMIN_COMMANDS.includes(interaction.commandName)
         && logSettings(interaction.guild.id).adminCommandLogging) {
         const sub = interaction.options.getSubcommand(false);
@@ -137,7 +150,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           actor: interaction.member ?? interaction.user,
         });
       }
-      await command.execute(interaction, client);
       return;
     }
     if (interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu() || interaction.isButton()
@@ -163,6 +175,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       } else if (interaction.customId.startsWith('logs:')) {
         const mod = await import('./commands/logs.js');
         await mod.handleLogsComponent(interaction, client);
+      } else if (interaction.customId.startsWith('blacklist:')) {
+        const mod = await import('./commands/blacklist.js');
+        await mod.handleBlacklistComponent(interaction, client);
       }
       return;
     }
@@ -187,7 +202,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
-client.on(Events.GuildMemberUpdate, async (_oldMember, newMember) => {
+client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
+  try {
+    await handleProtectedMemberUpdate(client, oldMember, newMember);
+  } catch (error) {
+    console.error('[protected-guard]', {
+      guildId: newMember.guild.id,
+      userId: newMember.id,
+      action: 'guildMemberUpdate',
+      outcome: 'failed',
+      error: error.message,
+    });
+  }
   try {
     await reconcileGuildMember(client, newMember.guild, newMember);
   } catch (error) {
@@ -279,6 +305,15 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
   try {
     recordAuditEntry(entry, guild);
+  } catch (error) {
+    console.error('[audit-log]', { guildId: guild.id, action: 'record-entry', outcome: 'failed', error: error.message });
+  }
+  try {
+    await handleProtectedAuditEntry(client, entry, guild);
+  } catch (error) {
+    console.error('[protected-guard]', { guildId: guild.id, userId: entry.executorId ?? null, action: 'audit-entry', outcome: 'failed', error: error.message });
+  }
+  try {
     await handleVoiceAuditEntry(client, entry);
   } catch (error) {
     console.error('[voice-abuse]', { guildId: guild.id, userId: entry.executorId ?? null, action: 'audit-entry', outcome: 'failed', error: error.message });

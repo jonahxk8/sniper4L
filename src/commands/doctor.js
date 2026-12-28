@@ -1,7 +1,7 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { checkGate } from '../capabilities.js';
 import { doctorEmbed, runDoctor } from '../doctor.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 
 export const data = new SlashCommandBuilder()
   .setName('doctor')
@@ -16,8 +16,8 @@ export function isDoctorAdmin(interaction) {
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   if (!isDoctorAdmin(interaction)) {
-    throw new BotError('MISSING_PERMISSION',
-      'Only the server owner, the configured bot owner, or a whitelisted member can run /doctor.');
+    throw new AuthorizationError(
+      'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can run /doctor.');
   }
   await interaction.deferReply({ ephemeral: true });
   const checks = await runDoctor(client, interaction.guild);

@@ -67,7 +67,21 @@ setGuardSettings(GUILD_ID, {
   ignoredCategories: [...channels.keys()].slice(0, 30),
   ignoredRoles: [...roles.keys()],
   trustedRoles: [...roles.keys()].slice(0, 30),
+  staffAdminRoles: [...roles.keys()].slice(0, 25),
 });
+// Phase 12 rows at max size: protected roles, blacklist, offenders,
+// hierarchy warnings (no members.me -> warnings render).
+for (const roleId of [...roles.keys()].slice(0, 30)) {
+  database.addProtectedRole(GUILD_ID, roleId, USER_ID);
+}
+for (const userId of [...members.keys()].slice(0, 30)) {
+  database.addRoleBlacklist(GUILD_ID, userId, [...roles.keys()][0], USER_ID);
+}
+for (const userId of [...members.keys()].slice(0, 10)) {
+  database.recordGuardOffence(GUILD_ID, userId);
+  database.recordGuardOffence(GUILD_ID, userId);
+  database.recordGuardOffence(GUILD_ID, userId);
+}
 for (let i = 0; i < 15; i += 1) {
   logEvent(null, guild, 'guard', {
     title: 'Guard action',
@@ -135,6 +149,10 @@ test('guard panel renders under Discord limits with dry-run on + populated lists
   assert.ok(text.includes('Dry Run'));
   assert.ok(text.includes('Whitelist: 30 bots, 60 members'));
   assert.ok(text.includes('+52 more'), 'allowlist names truncated with +N more');
+  assert.ok(text.includes('Protected Roles'), 'phase 12 protected row renders');
+  assert.ok(text.includes('Staff Admin Roles'), 'phase 12 staff row renders');
+  assert.ok(text.includes('Blacklist'), 'phase 12 blacklist row renders');
+  assert.ok(text.includes('Repeat Offenders'), 'phase 12 offender row renders');
 });
 
 test('every config panel passes Discord limit validation at max size', () => {

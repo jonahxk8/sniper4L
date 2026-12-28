@@ -107,9 +107,18 @@ export async function sendPrefixHelp(message, topic = null) {
   const caps = computeCapabilities(message.guild, message.member);
   const result = resolveHelpTopic(topic, caps, 'prefix');
   if (result.kind === 'error') {
-    return message.channel.send({
+    const sent = await message.channel.send({
       embeds: [messageEmbed(result.message)], allowedMentions: { parse: [] },
     }).catch(() => null);
+    // Prefix error replies auto-delete after 10s (guard hygiene);
+    // interactive help pages stay until their buttons expire.
+    if (sent && typeof sent.delete === 'function') {
+      const timer = setTimeout(() => {
+        Promise.resolve(sent.delete()).catch(() => {});
+      }, 10_000);
+      timer.unref?.();
+    }
+    return sent;
   }
   const sent = await message.channel.send(
     helpPayload(result.page, message.guild.id, message.author.id, 'prefix'),

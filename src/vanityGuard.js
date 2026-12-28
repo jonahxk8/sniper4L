@@ -8,6 +8,7 @@ import { BotError } from './errors.js';
 import { logEvent, queueBleedDm } from './logs.js';
 import { isBotAction, markBotAction } from './botActions.js';
 import { markRestoredByGuard } from './deletedRoles.js';
+import { resolveAuditActor } from './auditLog.js';
 
 const OWNER_ID = process.env.OWNER_ID;
 const GUARD_LOCKS = new Set();
@@ -24,13 +25,19 @@ function log(guildId, action, outcome, details = {}) {
 
 // --- Guard settings (phase 2): trusted bots/apps, dry-run, panic, modules ---
 // Stored additively in guild_settings under key 'guard':
-//   { trustedBots: string[], dryRun: boolean, panicUntil: number|null,
+//   { trustedBots: string[], staffAdminRoles: string[],
+//     dryRun: boolean, panicUntil: number|null,
 //     modules: { channels, roles, guild, emojis, stickers, webhooks,
 //                dangerousRoles } }  (all modules default on)
 // Trusted bots (e.g. ticket bots) may create/edit guarded things and their
 // accepted changes update the baseline, exactly like allowlisted humans.
-// During panic, the allowlist AND trusted bots are suspended: only the
-// guild owner, the configured OWNER_ID, and this bot pass. Dry-run is also
+// Staff admin roles (phase 12, /config -> Guard) bypass both guard
+// layers and count as full bot admin like the server owner; the role
+// IDs are configured per guild, never baked in. Discord Administrator
+// alone grants nothing.
+// During panic, the allowlist, trusted bots/roles AND staff admins are
+// suspended: only the guild owner, the configured OWNER_ID, and this
+// bot pass (panic = owner/OWNER_ID/bot only). Dry-run is also
 // suspended while panic is active (panic is an explicit emergency restore);
 // the dryRun setting itself is kept and resumes when panic ends.
 //
@@ -195,6 +202,7 @@ export function guardSettings(guildId) {
     ignoredCategories: idList(saved.ignoredCategories),
     ignoredRoles: idList(saved.ignoredRoles),
     trustedRoles: idList(saved.trustedRoles),
+    staffAdminRoles: idList(saved.staffAdminRoles),
     logUnguarded: Boolean(saved.logUnguarded),
   };
   settings.preset = guardPresetName(settings);
@@ -222,6 +230,7 @@ export function setGuardSettings(guildId, patch = {}) {
     ignoredCategories: patch.ignoredCategories !== undefined ? idList(patch.ignoredCategories) : current.ignoredCategories,
     ignoredRoles: patch.ignoredRoles !== undefined ? idList(patch.ignoredRoles) : current.ignoredRoles,
     trustedRoles: patch.trustedRoles !== undefined ? idList(patch.trustedRoles) : current.trustedRoles,
+    staffAdminRoles: patch.staffAdminRoles !== undefined ? idList(patch.staffAdminRoles) : current.staffAdminRoles,
     logUnguarded: patch.logUnguarded !== undefined ? Boolean(patch.logUnguarded) : current.logUnguarded,
   };
   setGuildSetting(guildId, 'guard', next);
@@ -385,7 +394,8 @@ function isAllowed(config, userId, guild = null) {
   const settings = guardSettings(guildId);
   if (settings.trustedBots.includes(userId)) return true;
   const member = guild?.members?.cache?.get(userId);
-  return Boolean(member && settings.trustedRoles.some((id) => member.roles?.cache?.has(id)));
+  return Boolean(member && [...settings.trustedRoles, ...settings.staffAdminRoles]
+    .some((id) => member.roles?.cache?.has(id)));
 }
 
 // Pure guard decision. Unverified actors are reverted (Jiah's explicit rule),
@@ -395,15 +405,17 @@ function isAllowed(config, userId, guild = null) {
 // guild owner, configured owner, and this bot pass).
 export function guardDecision({
   actorId, botId, guildOwnerId, configuredOwnerId, allowlist = [],
-  trustedBots = [], trustedRoles = [], actorRoleIds = [],
+  trustedBots = [], trustedRoles = [], staffAdminRoles = [], actorRoleIds = [],
   panic = false, panicActive = false, selfAction = false,
 }) {
   if (selfAction || (actorId && actorId === botId)) return 'bot';
   if (!actorId) return 'revert-unverified';
   if (actorId === guildOwnerId || actorId === configuredOwnerId) return 'allow';
+  // Panic suspends staff admins too: owner/OWNER_ID/bot only.
   if (panic || panicActive) return 'revert';
   if (allowlist.includes(actorId) || trustedBots.includes(actorId)) return 'allow';
   if (trustedRoles.some((id) => actorRoleIds.includes(id))) return 'allow';
+  if (staffAdminRoles.some((id) => actorRoleIds.includes(id))) return 'allow';
   return 'revert';
 }
 
@@ -419,6 +431,7 @@ function decide(guild, config, actorId, kind, targetId) {
     configuredOwnerId: OWNER_ID, allowlist: config.allowlist,
     trustedBots: settings.trustedBots,
     trustedRoles: settings.trustedRoles,
+    staffAdminRoles: settings.staffAdminRoles,
     actorRoleIds: actorId
       ? [...(guild.members.cache.get(actorId)?.roles?.cache?.keys() ?? [])] : [],
     panic: Boolean(settings.panicUntil && settings.panicUntil > Date.now()),
@@ -474,9 +487,9 @@ function revertCooldown(guildId, kind, targetId) {
   return false;
 }
 
-export function isGuardActorAllowed(guildId, userId) {
+export function isGuardActorAllowed(guildId, userId, guild = null) {
   const config = getGuardConfig(guildId);
-  return Boolean(config && isAllowed(config, userId));
+  return Boolean(isAllowed(config, userId, guild ?? { id: guildId }));
 }
 
 // --- Bleed DM + log alerts (aggregated in logs.js; never plain text) ---
@@ -565,112 +578,17 @@ async function notifyOwner(client, guild, summary, meta = {}) {
 const notifyGuard = notifyOwner;
 
 // --- Audit-log actor matching ---
-// Live entries fed by the integrator from GuildAuditLogEntryCreate via
-// recordAuditEntry(entry, guild). Cache is checked before/each retry so a
-// fast audit event beats slow REST audit-log visibility.
-const AUDIT_CACHE_TTL_MS = 2 * 60_000;
-const AUDIT_CACHE_MAX = 1000;
-const auditEntryCache = new Map(); // key -> normalized entry
-
-function normalizeAuditEntry(entry, guildId) {
-  if (!entry) return null;
-  const executorId = entry.executorId ?? entry.executor?.id ?? null;
-  const createdTimestamp = entry.createdTimestamp
-    ?? (entry.createdAt ? new Date(entry.createdAt).getTime() : Date.now());
-  return {
-    guildId: guildId ?? entry.guildId ?? entry.guild?.id ?? null,
-    entryId: entry.id ?? null,
-    action: entry.action,
-    targetId: entry.targetId ?? entry.target?.id ?? null,
-    extraChannelId: entry.extra?.channel?.id ?? entry.extraChannelId ?? null,
-    executorId,
-    createdTimestamp,
-    expiresAt: Date.now() + AUDIT_CACHE_TTL_MS,
-  };
-}
-
-export function recordAuditEntry(entry, guild = null) {
-  const guildId = typeof guild === 'string' ? guild : guild?.id ?? null;
-  const normalized = normalizeAuditEntry(entry, guildId);
-  if (!normalized?.guildId || !normalized.executorId) return null;
-  const key = normalized.entryId
-    ? `${normalized.guildId}:${normalized.entryId}`
-    : `${normalized.guildId}:${normalized.action}:${normalized.targetId}:${normalized.createdTimestamp}:${normalized.executorId}`;
-  auditEntryCache.set(key, normalized);
-  if (auditEntryCache.size > AUDIT_CACHE_MAX) {
-    const now = Date.now();
-    for (const [k, v] of auditEntryCache) if (v.expiresAt <= now) auditEntryCache.delete(k);
-    while (auditEntryCache.size > AUDIT_CACHE_MAX) {
-      auditEntryCache.delete(auditEntryCache.keys().next().value);
-    }
-  }
-  return normalized;
-}
-
-export function clearAuditEntryCache() {
-  auditEntryCache.clear();
-}
-
-// Pure matcher: action + target (or extra.channel.id) + tight window
-// [eventTime - 10s, now]; closest entry to eventTime wins.
-export function matchAuditEntry(entries, actions, targetId, eventTime, now = Date.now()) {
-  const wanted = new Set(Array.isArray(actions) ? actions : [actions]);
-  const candidates = [];
-  for (const raw of entries ?? []) {
-    const entry = raw?.executorId !== undefined || raw?.extraChannelId !== undefined
-      ? raw
-      : normalizeAuditEntry(raw, raw?.guildId ?? null);
-    if (!entry?.executorId || !wanted.has(entry.action)) continue;
-    if (entry.targetId !== targetId && entry.extraChannelId !== targetId) continue;
-    if (!(entry.createdTimestamp >= eventTime - 10_000 && entry.createdTimestamp <= now)) continue;
-    candidates.push(entry);
-  }
-  candidates.sort((a, b) =>
-    Math.abs(a.createdTimestamp - eventTime) - Math.abs(b.createdTimestamp - eventTime)
-    || b.createdTimestamp - a.createdTimestamp);
-  return candidates[0] ?? null;
-}
-
-function cachedAuditActor(guildId, actions, targetId, eventTime) {
-  const now = Date.now();
-  const entries = [];
-  for (const [key, entry] of auditEntryCache) {
-    if (entry.expiresAt <= now) { auditEntryCache.delete(key); continue; }
-    if (entry.guildId === guildId) entries.push(entry);
-  }
-  return matchAuditEntry(entries, actions, targetId, eventTime, now)?.executorId ?? null;
-}
-
-// auditActor(guild, actions, targetId, { eventTime, delays }) — the legacy
-// 4th argument (a delays array) is still accepted. Defaults retry at
-// [0, 800, 2000, 4000, 8000]ms before the actor is treated as unverified.
-export async function auditActor(guild, actions, targetId, options = {}) {
-  const opts = Array.isArray(options) ? { delays: options } : (options ?? {});
-  const eventTime = Number.isFinite(opts.eventTime) ? opts.eventTime : Date.now();
-  const delays = Array.isArray(opts.delays) && opts.delays.length
-    ? opts.delays : [0, 800, 2000, 4000, 8000];
-  const actionList = Array.isArray(actions) ? actions : [actions];
-  const fromCache = () => cachedAuditActor(guild.id, actionList, targetId, eventTime);
-  const cachedFirst = fromCache();
-  if (cachedFirst) return cachedFirst;
-  const me = guild.members?.me;
-  if (me?.permissions && !me.permissions.has(PermissionFlagsBits.ViewAuditLog)) return null;
-  for (const delay of delays) {
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    const cached = fromCache();
-    if (cached) return cached;
-    for (const action of actionList) {
-      const logs = await guild.fetchAuditLogs({ type: action, limit: 50 }).catch(() => null);
-      const entries = logs?.entries ? [...logs.entries.values()] : [];
-      for (const entry of entries) recordAuditEntry(entry, guild);
-      const match = matchAuditEntry(entries, actionList, targetId, eventTime, Date.now());
-      if (match?.executorId) return match.executorId;
-    }
-    const cachedAfterFetch = fromCache();
-    if (cachedAfterFetch) return cachedAfterFetch;
-  }
-  return null;
-}
+// Shared reader in src/auditLog.js (phase 12 add-on, ported from
+// jonahxk8/guard and merged with this guard's attribution): live
+// entries fed by GuildAuditLogEntryCreate via recordAuditEntry, cache
+// checked before/each retry, fetchAuditLogs pages (limit 50) on the
+// [0, 800, 2000, 4000, 8000]ms ladder, action+target match in
+// [eventTime-10s, now], tied matches naming different executors never
+// guess, 429s back off. Unverified after retries = auto-revert.
+export {
+  clearAuditEntryCache, matchAuditEntry, recordAuditEntry,
+} from './auditLog.js';
+export const auditActor = resolveAuditActor;
 
 function updateChannelSnapshot(config, channelId, value) {
   const snapshot = config.channel_snapshot ?? { channels: [], categoryMap: {} };

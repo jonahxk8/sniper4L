@@ -25,6 +25,7 @@ import {
 import {
   handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
 } from './personalRoles.js';
+import { markBotAction } from './botActions.js';
 
 const roleLocks = new Map();
 
@@ -287,6 +288,7 @@ async function addRewardRoleUnlocked(guild, member, roleKind) {
   }
   const hierarchy = canManageRole(guild, role);
   if (!hierarchy.ok) throw new BotError('ROLE_HIERARCHY', hierarchy.reason);
+  markBotAction(guild.id, 'member-role', member.id);
   await member.roles.add(role, `Server Rep ${roleKind} reward`);
   setRepRoleGrant(guild.id, member.id, roleKind, { roleId: role.id, grantedByBot: true, removeAfter: null });
   return { role, added: true };

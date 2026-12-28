@@ -1,4 +1,8 @@
-import { getGuildSetting, getTagConfig, insertBotLog, listBotLogs, pruneBotLogs, setGuildSetting } from './database.js';
+import { PermissionFlagsBits, WebhookClient } from 'discord.js';
+import {
+  deleteLogWebhookCache, getGuildSetting, getLogWebhookCache, getTagConfig,
+  insertBotLog, listBotLogs, pruneBotLogs, setGuildSetting, setLogWebhookCache,
+} from './database.js';
 import { bleedPayload, personLabel } from './bleed.js';
 
 // Per-guild log channel + per-category toggles (item 15). Categories:
@@ -94,6 +98,164 @@ export function summarizeEvents(items) {
   };
 }
 
+// --- Webhook log delivery (phase 12, from jonahxk8/guard) ---
+// Guard alerts (and every other log-channel post, since they all flow
+// through the aggregator below) go out through a webhook in the log
+// channel named "<bot name> Logs" (e.g. "rnk Logs"), like Bleed's logs,
+// instead of as the bot itself. The bot creates it when it has Manage
+// Webhooks; the webhook id/token are cached per guild in the database
+// (log_webhooks table — never in guild_settings, so config exports
+// cannot carry the token, and the token is never logged). Without the
+// permission, or when the webhook was deleted / a send fails, delivery
+// falls back to a normal bot message and the webhook is recreated on a
+// later post. A log is never lost because the webhook failed.
+export function logWebhookName(client, guild) {
+  const botName = client?.user?.username
+    ?? guild?.members?.me?.user?.username ?? null;
+  return botName ? `${botName} Logs` : 'Logs';
+}
+
+function botAvatarUrl(client, guild) {
+  const user = client?.user ?? guild?.members?.me?.user ?? null;
+  try { return user?.displayAvatarURL?.() ?? undefined; } catch { return undefined; }
+}
+
+function canManageWebhooks(guild) {
+  const permissions = guild?.members?.me?.permissions;
+  if (!permissions || typeof permissions.has !== 'function') return null; // unknown
+  try { return Boolean(permissions.has(PermissionFlagsBits.ManageWebhooks)); }
+  catch { return null; }
+}
+
+function webhookList(fetched) {
+  if (Array.isArray(fetched)) return fetched;
+  if (fetched && typeof fetched.values === 'function') return [...fetched.values()];
+  return [];
+}
+
+async function createLogWebhook(client, guild, channel, name) {
+  if (typeof channel?.createWebhook !== 'function') return null;
+  const avatar = botAvatarUrl(client, guild);
+  const created = await channel.createWebhook(
+    avatar ? { name, avatar } : { name },
+  ).catch(async () => channel.createWebhook({ name }).catch(() => null));
+  if (!created) return null;
+  setLogWebhookCache(guild.id, {
+    channelId: channel.id, webhookId: created.id,
+    webhookToken: created.token ?? null, name,
+  });
+  return created;
+}
+
+// Find (adopt), create, or return null when webhooks are unavailable.
+// A cached webhook for this channel is verified against the channel's
+// webhook list when that list can be read: a cached id that is gone
+// was deleted, so it is recreated instead of failing every send.
+export async function ensureLogWebhook(client, guild, channel) {
+  if (!guild?.id || !channel?.id) return null;
+  const name = logWebhookName(client, guild);
+  const botId = client?.user?.id ?? guild.members?.me?.id ?? null;
+  const cached = getLogWebhookCache(guild.id);
+  const cacheForChannel = cached?.channel_id === channel.id ? cached : null;
+  if (canManageWebhooks(guild) === false) {
+    // No Manage Webhooks: only a cached token can still send.
+    return cacheForChannel?.webhook_token
+      ? { id: cacheForChannel.webhook_id, token: cacheForChannel.webhook_token, name }
+      : null;
+  }
+  let existing = null;
+  if (typeof channel.fetchWebhooks === 'function') {
+    const fetched = await channel.fetchWebhooks().catch(() => null);
+    if (fetched) {
+      const list = webhookList(fetched);
+      existing = list.find((hook) => cacheForChannel
+        && hook.id === cacheForChannel.webhook_id)
+        ?? list.find((hook) => hook.name === name
+          && (!botId || !hook.owner?.id || hook.owner.id === botId))
+        ?? null;
+      if (!existing && cacheForChannel) deleteLogWebhookCache(guild.id);
+    }
+  } else if (cacheForChannel?.webhook_token) {
+    return { id: cacheForChannel.webhook_id, token: cacheForChannel.webhook_token, name };
+  }
+  if (existing) {
+    setLogWebhookCache(guild.id, {
+      channelId: channel.id, webhookId: existing.id,
+      webhookToken: existing.token ?? cacheForChannel?.webhook_token ?? null, name,
+    });
+    return existing;
+  }
+  return createLogWebhook(client, guild, channel, name);
+}
+
+const defaultWebhookFactory = ({ id, token }) => new WebhookClient({ id, token });
+
+async function tryWebhookSend(webhook, payload, webhookFactory) {
+  if (!webhook) return false;
+  let sender = webhook;
+  let owned = false;
+  if (typeof webhook.send !== 'function') {
+    if (!webhook.id || !webhook.token) return false;
+    sender = webhookFactory({ id: webhook.id, token: webhook.token });
+    owned = true;
+  }
+  try {
+    await sender.send(payload);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (owned) { try { sender.destroy?.(); } catch {} }
+  }
+}
+
+// Send one log payload through the "<bot name> Logs" webhook. Returns
+// true when the webhook delivered it. On any failure the stale cache
+// is dropped, one recreate is attempted, and false tells the caller to
+// fall back to a normal bot message.
+export async function sendViaLogWebhook(client, guild, channel, payload, {
+  webhookFactory = defaultWebhookFactory,
+} = {}) {
+  if (!guild?.id || !channel?.id) return false;
+  const name = logWebhookName(client, guild);
+  const avatarURL = botAvatarUrl(client, guild);
+  const webhookPayload = {
+    ...payload, username: name,
+    ...(avatarURL ? { avatarURL } : {}),
+    allowedMentions: { parse: [] },
+  };
+  const cached = getLogWebhookCache(guild.id);
+  if (cached?.channel_id === channel.id && cached.webhook_token) {
+    const sent = await tryWebhookSend(
+      { id: cached.webhook_id, token: cached.webhook_token },
+      webhookPayload, webhookFactory,
+    );
+    if (sent) return true;
+    deleteLogWebhookCache(guild.id); // deleted or revoked: recreate below
+  }
+  const webhook = await ensureLogWebhook(client, guild, channel).catch(() => null);
+  if (!webhook) return false;
+  // ensureLogWebhook may hand back the same cached token we just failed
+  // with when the channel list cannot be read; do not retry it blindly.
+  if (cached?.channel_id === channel.id
+    && webhook.id === cached.webhook_id && !webhook.send) return false;
+  const sent = await tryWebhookSend(webhook, webhookPayload, webhookFactory);
+  if (!sent) deleteLogWebhookCache(guild.id);
+  return sent;
+}
+
+// One log-channel delivery: webhook first, normal bot message as the
+// fallback (with the existing single transient retry). Returns
+// 'webhook', 'channel', or null when nothing could be delivered.
+export async function sendLogMessage(client, guild, channel, payload, options = {}) {
+  if (await sendViaLogWebhook(client, guild, channel, payload, options)) return 'webhook';
+  const sent = await channel.send(payload).catch(async () => {
+    await new Promise((r) => setTimeout(r, 2000));
+    return channel.send(payload).catch(() => null);
+  });
+  return sent ? 'channel' : null;
+}
+
 const logAggregator = new EventAggregator({
   windowMs: 12_000,
   onFlush: async (key, payload) => {
@@ -114,11 +276,9 @@ const logAggregator = new EventAggregator({
       }),
       allowedMentions: { parse: [] },
     };
-    // DB record already exists; retry transient channel failures once.
-    await channel.send(payloadMsg).catch(async () => {
-      await new Promise((r) => setTimeout(r, 2000));
-      await channel.send(payloadMsg).catch(() => {});
-    });
+    // Webhook ("<bot name> Logs") first, bot message fallback; the DB
+    // record already exists either way.
+    await sendLogMessage(client, guild, channel, payloadMsg);
   },
 });
 const pendingLogs = new Map();

@@ -1,5 +1,5 @@
 import { getPersonalRole } from './database.js';
-import { BotError } from './errors.js';
+import { AuthorizationError, BotError, isSilentIgnore } from './errors.js';
 import {
   addExistingFgRole, applyFgColor, authList, cleanupFgRoles, createFgRoleFor,
   dropFgRole, editPersonalRole, fgMembersList, fgRoleList, isFgAdmin,
@@ -21,8 +21,33 @@ import { restoreDeletedRole } from './deletedRoles.js';
 import { deletedRolesEmbed } from './commands/roles.js';
 import { resolveHelpTopic } from './helpData.js';
 import { helpPayload as buildHelpPayload, sendPrefixHelp } from './commands/help.js';
+import {
+  addBlacklistEntry, removeBlacklistEntry, toggleProtectedRole,
+} from './protectedRoles.js';
+import { protectResultText } from './commands/protect.js';
+import {
+  attachBlacklistExpiry, blacklistListPayload,
+} from './commands/blacklist.js';
 
 export const PREFIX = ',';
+
+// Prefix reply hygiene (guard repo): prefix replies are public, so
+// error replies auto-delete after 10s and other public replies after
+// 90s. Interactive messages (buttons) stay until their buttons expire.
+// The invoking command message is deleted after handling; unknown
+// ,commands are silent and their message is never touched (it may
+// belong to another bot — e.g. Greed owns ,protect and ,setup).
+export const PREFIX_ERROR_DELETE_MS = 10_000;
+export const PREFIX_REPLY_DELETE_MS = 90_000;
+
+export function schedulePrefixDelete(message, delayMs) {
+  if (!message || typeof message.delete !== 'function') return null;
+  const timer = setTimeout(() => {
+    Promise.resolve(message.delete()).catch(() => {});
+  }, delayMs);
+  timer.unref?.();
+  return timer;
+}
 
 // Pure parser: ",fg color #fff #000" -> { command:'fg', sub:'color', rest }
 // ",main <name>" is the guard alias for ,fg main.
@@ -46,10 +71,16 @@ export function parsePrefixCommand(content) {
     const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
     return { command: 'fg', sub: 'main', rest, args: rest ? rest.split(/\s+/) : [] };
   }
-  if (command === 'roles') {
+  if (command === 'roles' || command === 'blacklist') {
     const sub = match[2] ? match[2].toLowerCase() : null;
     const rest = (match[3] ?? '').trim();
-    return { command: 'roles', sub, rest, args: rest ? rest.split(/\s+/) : [] };
+    return { command, sub, rest, args: rest ? rest.split(/\s+/) : [] };
+  }
+  if (command === 'guard') {
+    // ,guard @role toggles role protection. NOT ,protect: Greed owns
+    // ,protect (and ,setup), so those names are never parsed here.
+    const rest = [match[2], match[3]].filter(Boolean).join(' ').trim();
+    return { command: 'guard', sub: null, rest, args: rest ? rest.split(/\s+/) : [] };
   }
   if (command !== 'fg') return null;
   // Bare ,fg has no subcommand: it points at help (guard-style), it is
@@ -78,7 +109,7 @@ function resolveRoleArg(guild, text) {
   if (id) return guild.roles.cache.get(id) ?? null;
   const needle = raw.toLowerCase();
   const matches = [...guild.roles.cache.values()]
-    .filter((role) => role.name.toLowerCase() === needle);
+    .filter((role) => role.name?.toLowerCase() === needle);
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {
     throw new BotError('AMBIGUOUS', `More than one role is named "${raw}". Use the @role mention or ID.`);
@@ -93,23 +124,78 @@ export async function handlePrefixMessage(message, client) {
   const guild = message.guild;
   const member = message.member;
   if (!member) return false;
-  const send = (payload) => message.channel.send({
-    allowedMentions: { parse: [] }, ...payload,
-  });
+  const send = async (payload) => {
+    const sent = await message.channel.send({
+      allowedMentions: { parse: [] }, ...payload,
+    });
+    // Interactive replies stay until their buttons expire; plain
+    // public replies auto-delete after 90s.
+    if (!payload.components?.length) schedulePrefixDelete(sent, PREFIX_REPLY_DELETE_MS);
+    return sent;
+  };
   const sendText = (summary, title = null) => send({
     embeds: [title ? bleedEmbed(client, { title, summary }) : messageEmbed(summary)],
   });
   try {
     if (parsed.command === 'help') {
       await sendPrefixHelp(message, parsed.topic);
-      // Guard-style: the invoking ,help message is deleted.
-      await message.delete?.().catch(() => {});
       return true;
     }
     const { sub, rest, args } = parsed;
+    if (parsed.command === 'guard' || parsed.command === 'blacklist') {
+      // Admin commands: gate first, so unauthorized use is silently
+      // ignored even with malformed arguments.
+      if (!canUseGate('whitelisted', computeCapabilities(guild, member))) {
+        throw new AuthorizationError(
+          'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can do that.');
+      }
+      if (parsed.command === 'guard') {
+        const role = resolveRoleArg(guild, rest);
+        if (!role) throw new BotError('BAD_INPUT', 'Usage: ,guard @role');
+        const result = toggleProtectedRole(guild, role, member);
+        await sendText(protectResultText(guild, result),
+          result.protected ? 'Role protected' : 'Role unprotected');
+        return true;
+      }
+      if (sub === 'list' || sub === null) {
+        const page = Number.parseInt(rest, 10) || 1;
+        const payload = blacklistListPayload(client, guild, member.id, page);
+        const sent = await send({
+          embeds: payload.embeds, components: payload.components,
+        });
+        attachBlacklistExpiry(sent, guild, member.id, payload.page);
+        return true;
+      }
+      if (sub === 'add' || sub === 'remove') {
+        if (args.length < 2) {
+          throw new BotError('BAD_INPUT', `Usage: ,blacklist ${sub} @user @role`);
+        }
+        const role = resolveRoleArg(guild, args[args.length - 1]);
+        if (!role) {
+          throw new BotError('NOT_FOUND', 'No role matches that. Use the @role mention or ID.');
+        }
+        const target = await resolveMember(guild, args.slice(0, -1).join(' '),
+          { allowBots: false });
+        if (sub === 'add') {
+          const { added } = addBlacklistEntry(guild, target, role, member);
+          await sendText(added
+            ? `${personLabel(target)} is now blacklisted from <@&${role.id}>. If they are given it, it will be removed instantly whoever gave it (except the server owner and staff admins).`
+            : `${personLabel(target)} is already blacklisted from <@&${role.id}>.`,
+          added ? 'Blacklisted' : 'Already blacklisted');
+        } else {
+          const { removed } = removeBlacklistEntry(guild, target, role, member);
+          await sendText(removed
+            ? `${personLabel(target)} is no longer blacklisted from <@&${role.id}>.`
+            : `${personLabel(target)} isn't blacklisted from <@&${role.id}>.`,
+          removed ? 'Blacklist entry removed' : 'Not blacklisted');
+        }
+        return true;
+      }
+      throw new BotError('BAD_INPUT', 'Usage: ,blacklist add|remove @user @role, or ,blacklist list');
+    }
     if (parsed.command === 'roles') {
       if (!canUseGate('whitelisted', computeCapabilities(guild, member))) {
-        throw new BotError('MISSING_PERMISSION',
+        throw new AuthorizationError(
           'Only the server owner, the configured bot owner, or a whitelisted member can use ,roles.');
       }
       if (sub === 'deleted' || sub === null) {
@@ -135,6 +221,18 @@ export async function handlePrefixMessage(message, client) {
       await sendPrefixHelp(message, 'fg');
       return true;
     }
+    // FG admin subcommands: gate before argument parsing so
+    // unauthorized use is silently ignored, not answered with a
+    // usage error. Bare ,fg vc / ,fg board still open help (help
+    // only shows what the member can use). Member commands they
+    // qualify for (share/color/auth/...) are unaffected.
+    const FG_ADMIN_SUBS = ['base', 'add', 'list', 'cleanup'];
+    const fgAdminAction = FG_ADMIN_SUBS.includes(sub)
+      || ((sub === 'vc' || sub === 'board') && Boolean(args[0]));
+    if (fgAdminAction && !isFgAdmin(guild, member)) {
+      throw new AuthorizationError(
+        'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can do that.');
+    }
     switch (sub) {
       case 'view':
       case 'info': {
@@ -148,6 +246,11 @@ export async function handlePrefixMessage(message, client) {
         let name = rest;
         const first = args[0] ?? '';
         if (/^<@!?\d+>$/.test(first) || /^\d{17,20}$/.test(first)) {
+          const targetId = first.replace(/[<@!>]/g, '');
+          if (targetId !== member.id && !isFgAdmin(guild, member)) {
+            throw new AuthorizationError(
+              'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can create an FG role for someone else.');
+          }
           target = await resolveMember(guild, first, { allowBots: false });
           name = args.slice(1).join(' ');
         }
@@ -238,7 +341,7 @@ export async function handlePrefixMessage(message, client) {
       }
       case 'list': {
         if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can list FG roles.');
+          throw new AuthorizationError( 'Only the server owner, the configured bot owner, or a whitelisted member can list FG roles.');
         }
         const entries = fgRoleList(guild);
         const lines = entries.slice(0, 25).map((e) => `${e.roleText} — Owner: ${e.ownerLabel}`);
@@ -342,7 +445,7 @@ export async function handlePrefixMessage(message, client) {
           return true;
         }
         if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can manage FG voice channels.');
+          throw new AuthorizationError( 'Only the server owner, the configured bot owner, or a whitelisted member can manage FG voice channels.');
         }
         const action = args[0].toLowerCase();
         if (action === 'setup') {
@@ -371,7 +474,7 @@ export async function handlePrefixMessage(message, client) {
           return true;
         }
         if (!isFgAdmin(guild, member)) {
-          throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can manage the FG board.');
+          throw new AuthorizationError( 'Only the server owner, the configured bot owner, or a whitelisted member can manage the FG board.');
         }
         const action = args[0].toLowerCase();
         if (action === 'emotes') {
@@ -416,10 +519,20 @@ export async function handlePrefixMessage(message, client) {
         return true;
     }
   } catch (error) {
+    // Silent ignore: unauthorized admin use gets no reply at all.
+    // The command message is still deleted (finally below).
+    if (isSilentIgnore(error)) return true;
     if (error instanceof BotError) {
-      await send({ embeds: [messageEmbed(error.message)] }).catch(() => {});
+      const sent = await message.channel.send({
+        embeds: [messageEmbed(error.message)], allowedMentions: { parse: [] },
+      }).catch(() => null);
+      schedulePrefixDelete(sent, PREFIX_ERROR_DELETE_MS);
       return true;
     }
     throw error;
+  } finally {
+    // Known ,command: delete the invoking message (best-effort).
+    // Unknown ,commands returned earlier and are never deleted.
+    await Promise.resolve(message.delete?.()).catch(() => {});
   }
 }

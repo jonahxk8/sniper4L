@@ -56,26 +56,28 @@ const PERSONAS = {
   authed: deriveCaps({ authed: true, tagWearer: true }),
   whitelisted: deriveCaps({ allowlisted: true }),
   trustedRole: deriveCaps({ trustedRole: true }),
+  staffAdmin: deriveCaps({ staffAdmin: true }),
   serverOwner: deriveCaps({ serverOwner: true }),
   botOwner: deriveCaps({ botOwner: true }),
 };
 
 test('permission matrix: gates per persona', () => {
   const matrix = {
-    // gate: [plain, tagWearer, fgOwner, holder, authed, whitelisted, serverOwner, botOwner]
-    everyone: [1, 1, 1, 1, 1, 1, 1, 1],
-    whitelisted: [0, 0, 0, 0, 0, 1, 1, 1],
-    owner: [0, 0, 0, 0, 0, 0, 1, 1],
-    botOwner: [0, 0, 0, 0, 0, 0, 0, 1],
-    fgOwner: [0, 0, 1, 0, 0, 0, 0, 0],
-    sharedHolder: [0, 0, 0, 1, 0, 0, 0, 0],
-    holdsFg: [0, 0, 1, 1, 0, 0, 0, 0],
-    canShare: [0, 0, 1, 0, 1, 0, 0, 0],
-    canAuth: [0, 0, 1, 0, 0, 0, 0, 0],
-    createFg: [0, 1, 0, 1, 1, 1, 1, 1],
+    // gate: [plain, tagWearer, fgOwner, holder, authed, whitelisted, staffAdmin, serverOwner, botOwner]
+    everyone: [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    whitelisted: [0, 0, 0, 0, 0, 1, 1, 1, 1],
+    owner: [0, 0, 0, 0, 0, 0, 1, 1, 1],
+    staffAdmin: [0, 0, 0, 0, 0, 0, 1, 0, 0],
+    botOwner: [0, 0, 0, 0, 0, 0, 0, 0, 1],
+    fgOwner: [0, 0, 1, 0, 0, 0, 0, 0, 0],
+    sharedHolder: [0, 0, 0, 1, 0, 0, 0, 0, 0],
+    holdsFg: [0, 0, 1, 1, 0, 0, 0, 0, 0],
+    canShare: [0, 0, 1, 0, 1, 0, 0, 0, 0],
+    canAuth: [0, 0, 1, 0, 0, 0, 0, 0, 0],
+    createFg: [0, 1, 0, 1, 1, 1, 1, 1, 1],
   };
   const order = ['plain', 'tagWearer', 'fgOwner', 'sharedHolder', 'authed',
-    'whitelisted', 'serverOwner', 'botOwner'];
+    'whitelisted', 'staffAdmin', 'serverOwner', 'botOwner'];
   for (const [gate, expected] of Object.entries(matrix)) {
     order.forEach((persona, i) => {
       assert.equal(canUseGate(gate, PERSONAS[persona]), Boolean(expected[i]),
@@ -89,7 +91,7 @@ test('permission matrix: gates per persona', () => {
 test('computeCapabilities: whitelist sources, Discord admin grants nothing', () => {
   const guild = fakeGuild('guild-caps');
   database.upsertGuardConfig(guild.id, { allowlist: ['wl-user'] });
-  database.setGuildSetting(guild.id, 'guard', { trustedRoles: ['trusted-role'] });
+  database.setGuildSetting(guild.id, 'guard', { trustedRoles: ['trusted-role'], staffAdminRoles: ['staff-role'] });
 
   const plain = computeCapabilities(guild, fakeMember('plain-1'));
   const admin = computeCapabilities(guild, fakeMember('admin-1', { admin: true }));
@@ -100,6 +102,14 @@ test('computeCapabilities: whitelist sources, Discord admin grants nothing', () 
   assert.equal(computeCapabilities(guild,
     fakeMember('role-user', { roles: ['trusted-role'] })).whitelisted, true);
   assert.equal(computeCapabilities(guild, fakeMember('server-owner')).owner, true);
+  // Staff admin role: full bot admin like owner, but backup stays
+  // OWNER_ID-only and Discord Administrator still grants nothing.
+  const staff = computeCapabilities(guild, fakeMember('staff-1', { roles: ['staff-role'] }));
+  assert.equal(staff.staffAdmin, true);
+  assert.equal(staff.owner, true);
+  assert.equal(staff.whitelisted, true);
+  assert.equal(staff.botOwner, false);
+  assert.equal(canUseGate('botOwner', staff), false);
   const botOwner = computeCapabilities(guild, fakeMember('bot-owner'));
   assert.equal(botOwner.botOwner, true);
   assert.equal(botOwner.whitelisted, true);
@@ -161,6 +171,7 @@ test('help visibility per persona', () => {
 
   const whitelisted = visibleKeys(PERSONAS.whitelisted);
   for (const key of ['config', 'setup', 'doctor', 'logs view', 'guard status',
+    'protect', 'blacklist add', 'blacklist remove', 'blacklist list',
     'tag config', 'rep setup', 'icon add', 'fg list', 'fg base', 'fg create']) {
     assert.ok(whitelisted.includes(key), key);
   }
@@ -173,6 +184,12 @@ test('help visibility per persona', () => {
   assert.ok(serverOwner.includes('guard setup'));
   assert.ok(serverOwner.includes('guard whitelist add'));
   assert.ok(!serverOwner.includes('backup create'));
+
+  const staffAdmin = visibleKeys(PERSONAS.staffAdmin);
+  assert.ok(staffAdmin.includes('guard setup'));
+  assert.ok(staffAdmin.includes('guard whitelist add'));
+  assert.ok(staffAdmin.includes('protect'));
+  assert.ok(!staffAdmin.includes('backup create'));
 
   const botOwner = visibleKeys(PERSONAS.botOwner);
   assert.ok(botOwner.includes('backup create'));
@@ -244,12 +261,18 @@ test('syntax-form isolation: slash help vs prefix help', () => {
   assert.ok(prefixPage.fields.every((f) => f.name.startsWith('`,') || f.name.startsWith('`,fg')));
   assert.ok(!JSON.stringify(prefixPage).includes('/fg'));
 
-  // Slash-only commands/categories are absent from prefix help.
-  assert.equal(resolveHelpTopic('guard', whitelisted, 'prefix').kind, 'error');
+  // Slash-only commands are absent from prefix help; the Guard
+  // category shows only ,guard (the /protect prefix form — Greed
+  // owns ,protect) and Blacklist shows its ,blacklist forms.
+  const prefixGuard = resolveHelpTopic('guard', whitelisted, 'prefix').page;
+  assert.deepEqual(prefixGuard.fields.map((f) => f.name), ['`,guard @role`']);
+  assert.ok(!JSON.stringify(prefixGuard).includes('/protect'));
+  const prefixBlacklist = resolveHelpTopic('blacklist', whitelisted, 'prefix').page;
+  assert.ok(prefixBlacklist.fields.every((f) => f.name.startsWith('`,blacklist')));
   assert.equal(resolveHelpTopic('fg board emotes', whitelisted, 'prefix').kind, 'error');
   assert.equal(resolveHelpTopic('fg repair', whitelisted, 'prefix').kind, 'error');
   const prefixMain = resolveHelpTopic(null, whitelisted, 'prefix').page;
-  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG', 'Roles']);
+  assert.deepEqual(prefixMain.fields.map((f) => f.name), ['FG', 'Guard', 'Blacklist', 'Roles']);
   const prefixCreate = resolveHelpTopic('fg create', PERSONAS.tagWearer, 'prefix').page;
   assert.ok(prefixCreate.fields[0].value.includes(',fg create'));
   assert.ok(!prefixCreate.fields[0].value.includes('/fg'));
@@ -271,7 +294,8 @@ test('catalogue covers every real command exactly once', () => {
     'guard setup', 'guard disable', 'guard status', 'guard dry-run',
     'guard panic', 'guard panic-off', 'guard whitelist add',
     'guard whitelist remove', 'guard whitelist list', 'guard trusted add',
-    'guard trusted remove', 'guard trusted list',
+    'guard trusted remove', 'guard trusted list', 'protect',
+    'blacklist add', 'blacklist remove', 'blacklist list',
     'icon add', 'icon list', 'icon remove', 'icon clear', 'icon interval',
     'icon start', 'icon stop', 'icon next', 'icon status',
     'config', 'setup', 'doctor', 'logs view',
@@ -348,7 +372,7 @@ test('guard/backup stricter gates: owner and botOwner', async () => {
   // Whitelisted cannot manage the whitelist.
   await assert.rejects(() => guard.execute(fakeInteraction(guild,
     fakeMember('wl-guard'), { options: options('whitelist', 'add') }), null),
-  /server owner or the configured bot owner/);
+  /server owner, the configured bot owner, or a staff admin/);
   // Server owner can, by username (username recognition).
   const target = fakeMember('newperson');
   guild.members.cache.set(target.id, target);

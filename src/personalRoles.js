@@ -10,7 +10,7 @@ import {
   updatePersonalShare, upsertPersonalRole, upsertPersonalRoleConfig,
 } from './database.js';
 import { DEFAULT_AVATAR_COLOR, getMemberAvatarDominantColor } from './avatarColor.js';
-import { BotError } from './errors.js';
+import { AuthorizationError, BotError } from './errors.js';
 import { primaryGuildState, readPrimaryGuild } from './guildTag.js';
 import { canManageRole } from './permissions.js';
 import { normalizeHex } from './ui.js';
@@ -1117,7 +1117,7 @@ export function fgBaseRoleId(guildId) {
 
 export async function setFgBaseRole(guild, actor, role) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can set the FG base role.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can set the FG base role.');
   }
   if (!role || role.id === guild.id || role.managed) {
     throw new BotError('BAD_INPUT', "That role can't be the FG base role.");
@@ -1151,7 +1151,7 @@ export function fgSlotDecision({ existing, targetIsSelf }) {
 export async function createFgRoleFor(guild, actor, target, name) {
   const forSelf = actor.id === target.id;
   if (!forSelf && !isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can create an FG role for someone else.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can create an FG role for someone else.');
   }
   if (target.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(target)} is a bot/app and cannot own an FG role.`);
   const existing = getPersonalRole(guild.id, target.id);
@@ -1175,7 +1175,7 @@ export async function createFgRoleFor(guild, actor, target, name) {
 
 export async function addExistingFgRole(guild, actor, role, target) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can add an existing role as an FG role.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can add an existing role as an FG role.');
   }
   if (!role || role.id === guild.id || role.managed) {
     throw new BotError('BAD_INPUT', "That role can't be an FG role.");
@@ -1418,7 +1418,7 @@ export function fgRoleList(guild) {
 
 export async function cleanupFgRoles(guild, actor) {
   if (!isFgAdmin(guild, actor)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can clean up FG roles.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can clean up FG roles.');
   }
   let removed = 0; let stale = 0; const failed = [];
   for (const row of listPersonalRoles(guild.id)) {

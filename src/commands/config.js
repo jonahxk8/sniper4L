@@ -10,7 +10,7 @@ import {
 } from '../database.js';
 import { personLabel, resolveMember } from '../bleed.js';
 import { LOG_CATEGORIES, logEvent, logSettings, setLogSettings } from '../logs.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { badgeName } from '../guildTag.js';
 import {
   applyNextIcon, clearAllIconImages, iconConfig, startIconCycler, stopIconCycler, validateInterval,
@@ -30,6 +30,7 @@ import {
   setGuardSubEnabled,
 } from '../vanityGuard.js';
 import { fgSettings, setFgSettings, validTimezone } from '../fgActivity.js';
+import { protectedGuardStatus } from '../protectedRoles.js';
 import { repThanksPreview, repThanksSettings, setRepThanksSettings } from '../repThanks.js';
 import { formatGrace, reppingSettings, setReppingSettings } from '../repping.js';
 import { deletedRoleSettings, setDeletedRoleSettings } from '../deletedRoles.js';
@@ -268,14 +269,32 @@ function guardView(client, guild, userId) {
   };
   const allowNames = nameList(guard?.allowlist);
   const trustedNames = nameList(settings.trustedBots);
+  const protectedStatus = protectedGuardStatus(guild);
+  const protectedNames = protectedStatus.protectedRoles.length
+    ? protectedStatus.protectedRoles.slice(0, 8)
+      .map((role) => (role.exists ? `<@&${role.id}>` : `\`${role.id}\``)).join(' ')
+      + (protectedStatus.protectedRoles.length > 8
+        ? ` +${protectedStatus.protectedRoles.length - 8} more` : '')
+    : 'None yet — /protect @role (prefix ,guard @role)';
+  const staffNames = protectedStatus.staffAdminRoles.length
+    ? protectedStatus.staffAdminRoles.slice(0, 8)
+      .map((id) => (guild.roles.cache.has(id) ? `<@&${id}>` : `\`${id}\``)).join(' ')
+    : 'None — pick below';
   return configContainer({
     title: 'Antinuke', icon: '🛡️',
-    description: 'Whitelist = server owner + configured bot owner + allowlisted members + trusted roles. Whitelisted members can use admin commands and change guarded settings; trusted bots may also change guarded settings. Discord Administrator / Manage Server alone grants nothing. Other changes — including unverified ones — are reverted. The bot never reverts its own actions.',
+    description: 'Whitelist = server owner + configured bot owner + staff admins + allowlisted members + trusted roles. Staff admins have full bot admin like the owner. Whitelisted members can use admin commands, change guarded settings, and assign protected roles; trusted bots may also change guarded settings. Discord Administrator / Manage Server alone grants nothing. Other changes and protected-role grants — including unverified ones — are reverted. The bot never reverts its own actions.',
     modules: [
       { name: 'Guard', on: Boolean(guard?.enabled), subtext: `${guard?.channel_snapshot?.channels?.length ?? 0} channels, ${guard?.snapshot?.roles?.length ?? 0} roles in baseline` },
       ...GUARD_MODULES.map((m) => ({ name: m.label, on: guardModuleOn(guild.id, m.value) })),
       { name: 'Preset', on: true, subtext: `Current: ${settings.preset[0].toUpperCase()}${settings.preset.slice(1)}` },
       { name: 'Exemptions', on: true, subtext: `${settings.ignoredChannels.length} channels, ${settings.ignoredCategories.length} categories, ${settings.ignoredRoles.length} roles ignored · ${settings.trustedRoles.length} trusted roles` },
+      { name: 'Protected Roles', on: protectedStatus.protectedRoles.length > 0, subtext: protectedNames },
+      { name: 'Blacklist', on: protectedStatus.blacklistCount > 0, subtext: `${protectedStatus.blacklistCount} entries · /blacklist list` },
+      { name: 'Staff Admin Roles', on: protectedStatus.staffAdminRoles.length > 0, subtext: `${staffNames} · full bot admin, bypass both guard layers` },
+      { name: 'Repeat Offenders', on: protectedStatus.repeatOffenders.length > 0, subtext: protectedStatus.repeatOffenders.length ? `${protectedStatus.repeatOffenders.length} member(s) at 3+ unauthorized assignments · /guard status` : 'None at 3+ unauthorized assignments' },
+      ...(protectedStatus.hierarchyWarnings.length
+        ? [{ name: 'Hierarchy Warnings', on: false, subtext: protectedStatus.hierarchyWarnings.join(' ') }]
+        : []),
       { name: 'Log Unguarded Actions', on: settings.logUnguarded, subtext: 'Quiet DB-only log entries for unguarded actions' },
       { name: 'Dry Run', on: isGuardDryRun(guild.id), subtext: 'Logs what would be reverted, changes nothing' },
       { name: 'Panic Lockdown', on: isPanicActive(guild.id), subtext: 'Allowlist/trusted bots suspended; baseline restored' },
@@ -300,6 +319,10 @@ function guardView(client, guild, userId) {
       new ActionRowBuilder().addComponents(new UserSelectMenuBuilder()
         .setCustomId(cid(guild.id, userId, 'guard', 'allow-remove'))
         .setPlaceholder('Remove a member from the allowlist').setMinValues(1).setMaxValues(1)),
+      new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder()
+        .setCustomId(cid(guild.id, userId, 'guard', 'staff-admin-roles'))
+        .setPlaceholder('Pick staff admin roles (full bot admin)')
+        .setMinValues(0).setMaxValues(25)),
     ],
     rows: [
       row(`Whitelist: ${settings.trustedBots?.length ?? 0} bots, ${guard?.allowlist?.length ?? 0} members`,
@@ -313,7 +336,7 @@ function guardView(client, guild, userId) {
         viewButton(cid(guild.id, userId, 'guard', 'exemptions'), 'View')),
       row('Baseline', guard?.enabled ? 'Refresh to accept current settings as the new baseline' : 'Save current settings and enable the guard',
         editButton(cid(guild.id, userId, 'guard', 'setup'), guard?.enabled ? 'Refresh' : 'Set up')),
-      row('Panic Lockdown', isPanicActive(guild.id) ? 'Active — tap to end' : 'Restore baseline now and suspend allowlist/trusted bots for 60 minutes',
+      row('Panic Lockdown', isPanicActive(guild.id) ? 'Active — tap to end' : 'Restore baseline now and suspend allowlist/trusted bots/staff admins for 60 minutes',
         new ButtonBuilder().setCustomId(cid(guild.id, userId, 'guard', 'panic'))
           .setLabel(isPanicActive(guild.id) ? 'End panic' : 'Panic').setStyle(ButtonStyle.Danger)),
       row(`Mod Log: ${logSettings(guild.id).channelId ? `<#${logSettings(guild.id).channelId}>` : 'Not set'}`,
@@ -476,7 +499,7 @@ function disableComponents(components) {
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   const view = homeView(client, interaction.guild, interaction.user.id);
   await interaction.reply({ ...view, flags: view.flags | MessageFlags.Ephemeral });
   const message = await interaction.fetchReply().catch(() => null);
@@ -501,11 +524,12 @@ function modal(guildId, userId, category, action, title, fields) {
   return m;
 }
 
-// Guard settings stay owner-only (server owner or OWNER_ID), even
-// though the rest of /config is whitelisted. Re-checked per press.
+// Guard settings stay owner-gate (server owner, OWNER_ID, or staff
+// admin), even though the rest of /config is whitelisted. Re-checked
+// per press; unauthorized presses are silently ignored.
 async function assertGuardAdmin(interaction) {
   if (checkGate(interaction, 'owner') !== null) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner or the configured bot owner can change Guard settings.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, or a staff admin can change Guard settings.');
   }
 }
 
@@ -523,7 +547,7 @@ export async function handleConfigComponent(interaction, client) {
     return;
   }
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   const guild = interaction.guild;
   const userId = interaction.user.id;
   const show = (cat) => interaction.update(configView(cat, client, guild, userId));
@@ -721,6 +745,8 @@ export async function handleConfigComponent(interaction, client) {
     } else if (action === 'allow-remove') {
       if (!getGuardConfig(guild.id)) throw new BotError('BAD_INPUT', 'Set up the guard first.');
       removeGuardAllowlistUser(guild.id, interaction.values[0]);
+    } else if (action === 'staff-admin-roles') {
+      setGuardSettings(guild.id, { staffAdminRoles: interaction.values ?? [] });
     } else if (action.startsWith('module-')) {
       const mod = action.slice(7);
       const settings = guardSettings(guild.id);
@@ -812,7 +838,7 @@ export async function handleConfigModal(interaction, client) {
   const parsed = parsePanelCustomId(interaction.customId, 'cfg-modal');
   if (!parsed || parsed.guildId !== interaction.guildId || parsed.userId !== interaction.user.id) return;
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   const guild = interaction.guild;
   const userId = interaction.user.id;
   const { category } = parsed;
@@ -883,7 +909,7 @@ export async function handleConfigModal(interaction, client) {
     }
     upsertRepConfig(guild.id, { abuse_threshold: threshold, abuse_window_minutes: window });
   } else if (category === 'guard' && action === 'trusted-add') {
-    if (checkGate(interaction, 'owner') !== null) throw new BotError('MISSING_PERMISSION', 'Only the server owner or the configured bot owner can change Guard settings.');
+    if (checkGate(interaction, 'owner') !== null) throw new AuthorizationError('Only the server owner, the configured bot owner, or a staff admin can change Guard settings.');
     const member = await resolveMember(guild, value('bot'), { allowBots: true });
     if (!member.user?.bot) throw new BotError('BAD_INPUT', `${personLabel(member)} is not a bot/app. Use the allowlist for people.`);
     const settings = guardSettings(guild.id);

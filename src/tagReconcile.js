@@ -19,6 +19,7 @@ import {
   handleFgQualificationLoss, restorePersonalRole, restoreSharedFgRoles,
 } from './personalRoles.js';
 import { formatGrace, recordReppingSweep, reppingSettings } from './repping.js';
+import { markBotAction } from './botActions.js';
 
 const guildLocks = new Map();
 const memberLocks = new Map();
@@ -140,6 +141,7 @@ async function reconcileMember(client, guild, member) {
         const check = canManageRole(guild, role);
         if (check.ok) {
           if (!fresh.roles.cache.has(role.id)) {
+            markBotAction(guild.id, 'member-role', fresh.id);
             await fresh.roles.add(role, 'Guild tag adoption reward').catch((error) => {
               console.error('[tag-role]', { guildId: guild.id, userId: member.id, action: 'grant', outcome: 'failed', error: error.message });
             });

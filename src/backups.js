@@ -2,8 +2,10 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  exportDatabaseBytes, getGuardConfig, getIconConfig, getPersonalRoleConfig, insertDeletedRole, listDeletedRoles,
+  addProtectedRole, addRoleBlacklist, exportDatabaseBytes, getGuardConfig,
+  getIconConfig, getPersonalRoleConfig, insertDeletedRole, listDeletedRoles,
   getRepConfig, getTagConfig, listGuildSettings, listIconImages,
+  listProtectedRoles, listRoleBlacklist,
   replaceDatabaseBytes, setGuildSetting, upsertGuardConfig, upsertIconConfig,
   upsertPersonalRoleConfig, upsertRepConfig, upsertTagConfig,
 } from './database.js';
@@ -284,8 +286,24 @@ export function exportConfig(guild) {
       enabled: bool(icon?.enabled),
       interval: icon?.interval_minutes ?? 30,
     },
-    // Allowlist only: the guard snapshot/baseline is never exported.
-    guard: { allowlist: [...(guard?.allowlist ?? [])] },
+    // Allowlist + protected-role layer: the guard snapshot/baseline is
+    // never exported. Staff admin roles ride in settings.guard below.
+    // Guard offences and the log-webhook cache (which holds a secret
+    // token) are deliberately NOT in config exports; full database
+    // backups include every table, offences and webhook cache too.
+    guard: {
+      allowlist: [...(guard?.allowlist ?? [])],
+      protectedRoles: listProtectedRoles(guildId).map((row) => row.role_id),
+      blacklist: (() => {
+        const entries = [];
+        for (let offset = 0; ; offset += 100) {
+          const { rows, total } = listRoleBlacklist(guildId, { limit: 100, offset });
+          entries.push(...rows.map((row) => ({ userId: row.user_id, roleId: row.role_id })));
+          if (entries.length >= total || !rows.length) break;
+        }
+        return entries;
+      })(),
+    },
     settings: scrubSecrets(listGuildSettings(guildId)),
     // Deleted-role cache metadata. Icon BYTES are not in the config
     // export (they can be large); they live in the full database
@@ -427,6 +445,19 @@ export function validateImport(obj) {
         fail('Import file: guard.allowlist must be a list of at most 50 Discord user IDs.');
       }
     }
+    if (obj.guard.protectedRoles !== undefined) {
+      if (!Array.isArray(obj.guard.protectedRoles) || obj.guard.protectedRoles.length > 100
+        || obj.guard.protectedRoles.some((id) => typeof id !== 'string' || !SNOWFLAKE.test(id))) {
+        fail('Import file: guard.protectedRoles must be a list of at most 100 Discord role IDs.');
+      }
+    }
+    if (obj.guard.blacklist !== undefined) {
+      if (!Array.isArray(obj.guard.blacklist) || obj.guard.blacklist.length > 1000
+        || obj.guard.blacklist.some((entry) => !entry || typeof entry !== 'object'
+          || !SNOWFLAKE.test(entry.userId ?? '') || !SNOWFLAKE.test(entry.roleId ?? ''))) {
+        fail('Import file: guard.blacklist must be a list of at most 1000 { userId, roleId } Discord IDs.');
+      }
+    }
   }
   if (obj.settings !== undefined && obj.settings !== null) {
     assertPlainObject(obj.settings, 'settings');
@@ -527,6 +558,26 @@ export function applyImport(guild, obj) {
     upsertGuardConfig(guild.id, { allowlist: [...obj.guard.allowlist] });
     lines.push(`Guard allowlist applied (${obj.guard.allowlist.length} user(s)). Guard baseline/enabled state was not imported.`);
   }
+  if (Array.isArray(obj.guard?.protectedRoles)) {
+    let applied = 0;
+    for (const roleId of obj.guard.protectedRoles) {
+      if (!roleExists(roleId)) {
+        lines.push(`Dropped protected role ${roleId}: role does not exist in this server.`);
+        continue;
+      }
+      if (addProtectedRole(guild.id, roleId, null)) applied += 1;
+    }
+    lines.push(`Protected roles applied (${applied} new).`);
+  }
+  if (Array.isArray(obj.guard?.blacklist)) {
+    const protectedIds = new Set(listProtectedRoles(guild.id).map((row) => row.role_id));
+    let applied = 0;
+    for (const entry of obj.guard.blacklist) {
+      if (!roleExists(entry.roleId) || !protectedIds.has(entry.roleId)) continue;
+      if (addRoleBlacklist(guild.id, entry.userId, entry.roleId, null)) applied += 1;
+    }
+    lines.push(`Blacklist entries applied (${applied} new; entries for roles that are not protected here were skipped).`);
+  }
   if (obj.settings) {
     const settings = scrubSecrets(obj.settings);
     let applied = 0;
@@ -549,6 +600,7 @@ export function applyImport(guild, obj) {
           ignoredCategories: keepIds(value.ignoredCategories, channelExists),
           ignoredRoles: keepIds(value.ignoredRoles, roleExists),
           trustedRoles: keepIds(value.trustedRoles, roleExists),
+          staffAdminRoles: keepIds(value.staffAdminRoles, roleExists),
           logUnguarded: Boolean(value.logUnguarded),
         });
         lines.push('Guard preset/sub-toggles/exemptions applied (baseline not imported).');

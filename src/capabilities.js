@@ -4,9 +4,13 @@
 // (src/helpData.js) and every execution gate read from it, so help can
 // never show a command the member cannot run (or hide one they can).
 //
-// The whitelist is: the server owner, the configured OWNER_ID, users on
-// the guard allowlist (/guard whitelist), and members holding a guard
-// trusted role (/config -> Guard -> Exemptions). Discord permissions
+// The whitelist is: the server owner, the configured OWNER_ID, holders
+// of a staff admin role (/config -> Guard -> Staff Admin Roles, phase
+// 12), users on the guard allowlist (/guard whitelist), and members
+// holding a guard trusted role (/config -> Guard -> Exemptions).
+// Staff admins have full bot admin exactly like the server owner (the
+// "owner" gate includes them); only /backup stays OWNER_ID-only.
+// Discord permissions
 // NEVER feed into these flags: Administrator / Manage Server alone
 // grants nothing, exactly like the guard repo. A non-whitelisted admin
 // is a plain member here.
@@ -23,7 +27,7 @@ import {
   getGuardConfig, getGuildSetting, getPersonalRole, getRepRoleGrant,
   getTagMember, listPersonalAuthForUser, listPersonalSharesForUser,
 } from './database.js';
-import { BotError } from './errors.js';
+import { AuthorizationError } from './errors.js';
 import { primaryGuildState, readPrimaryGuild } from './guildTag.js';
 
 // --- FG eligibility (moved here from personalRoles.js so help and
@@ -75,13 +79,15 @@ function memberHasRole(member, roleId) {
  * Fill in capability defaults and derive the combined flags. Pure, so
  * tests (and help personas) can build a capability set from base flags.
  *
- * Base flags: serverOwner, botOwner, allowlisted, trustedRole,
- * fgOwner, sharedHolder, authed, tagWearer, vcPerm.
+ * Base flags: serverOwner, botOwner, staffAdmin, allowlisted,
+ * trustedRole, fgOwner, sharedHolder, authed, tagWearer, vcPerm.
  */
 export function deriveCaps(partial = {}) {
   const serverOwner = Boolean(partial.serverOwner);
   const botOwner = Boolean(partial.botOwner);
-  const owner = serverOwner || botOwner;
+  const staffAdmin = Boolean(partial.staffAdmin);
+  // Full bot admin: server owner, configured owner, or staff admin.
+  const owner = serverOwner || botOwner || staffAdmin;
   const allowlisted = Boolean(partial.allowlisted);
   const trustedRole = Boolean(partial.trustedRole);
   // Effective whitelist: owner + allowlist users + trusted roles.
@@ -96,6 +102,7 @@ export function deriveCaps(partial = {}) {
   return {
     serverOwner,
     botOwner,
+    staffAdmin,
     owner,
     allowlisted,
     trustedRole,
@@ -124,7 +131,8 @@ export function deriveCaps(partial = {}) {
 
 /** Every capability on (tests). */
 export const ALL_CAPS = deriveCaps({
-  serverOwner: true, botOwner: true, allowlisted: true, trustedRole: true,
+  serverOwner: true, botOwner: true, staffAdmin: true,
+  allowlisted: true, trustedRole: true,
   fgOwner: true, sharedHolder: true, authed: true,
   tagWearer: true, vcPerm: true,
 });
@@ -135,6 +143,7 @@ export function canUseGate(gate, caps) {
     case 'everyone': return true;
     case 'whitelisted': return Boolean(caps.whitelisted);
     case 'owner': return Boolean(caps.owner);
+    case 'staffAdmin': return Boolean(caps.staffAdmin);
     case 'botOwner': return Boolean(caps.botOwner);
     case 'fgOwner': return Boolean(caps.fgOwner);
     case 'sharedHolder': return Boolean(caps.sharedHolder);
@@ -165,6 +174,7 @@ export function computeCapabilities(guild, member, { ownerId = process.env.OWNER
   const allowlist = getGuardConfig(guild.id)?.allowlist ?? [];
   const guard = getGuildSetting(guild.id, 'guard', null) ?? {};
   const trustedRoles = Array.isArray(guard.trustedRoles) ? guard.trustedRoles : [];
+  const staffAdminRoles = Array.isArray(guard.staffAdminRoles) ? guard.staffAdminRoles : [];
   const own = getPersonalRole(guild.id, userId);
   const sharedHolder = listPersonalSharesForUser(guild.id, userId)
     .some((row) => row.owner_id !== userId && activeFgOwner(guild.id, row.owner_id));
@@ -178,6 +188,7 @@ export function computeCapabilities(guild, member, { ownerId = process.env.OWNER
   return deriveCaps({
     serverOwner: Boolean(guild.ownerId) && userId === guild.ownerId,
     botOwner: Boolean(ownerId) && userId === ownerId,
+    staffAdmin: staffAdminRoles.some((roleId) => memberHasRole(member, roleId)),
     allowlisted: allowlist.includes(userId),
     trustedRole: trustedRoles.some((roleId) => memberHasRole(member, roleId)),
     fgOwner: Boolean(own?.role_id && own.active),
@@ -189,10 +200,10 @@ export function computeCapabilities(guild, member, { ownerId = process.env.OWNER
 }
 
 export const WHITELIST_MESSAGE =
-  'Only the server owner, the configured bot owner, or a whitelisted member can do that. '
+  'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can do that. '
   + 'Discord Administrator / Manage Server alone does not count.';
 export const OWNER_MESSAGE =
-  'Only the server owner or the configured bot owner can do that.';
+  'Only the server owner, the configured bot owner, or a staff admin can do that.';
 export const BOT_OWNER_MESSAGE =
   'Only the configured bot owner can do that.';
 
@@ -210,14 +221,15 @@ export function checkGate(interaction, gate) {
 /** Throwing form of checkGate for command handlers. */
 export function assertGate(interaction, gate) {
   const error = checkGate(interaction, gate);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  // Authorization failure on an admin surface: silent ignore (phase 12).
+  if (error) throw new AuthorizationError(error);
 }
 
 /** Throwing gate check from a guild + member (prefix commands, FG). */
 export function assertMemberGate(guild, member, gate, message = null) {
   const caps = computeCapabilities(guild, member);
   if (canUseGate(gate, caps)) return caps;
-  throw new BotError('MISSING_PERMISSION', message
+  throw new AuthorizationError(message
     ?? (gate === 'owner' ? OWNER_MESSAGE
       : gate === 'botOwner' ? BOT_OWNER_MESSAGE : WHITELIST_MESSAGE));
 }

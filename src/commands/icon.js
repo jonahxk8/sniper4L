@@ -1,6 +1,6 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { listIconImages } from '../database.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import {
   applyNextIcon, clearAllIconImages, downloadIcon, iconConfig, removeIconImage,
   startIconCycler, stopIconCycler, storeIconImage, validateInterval,
@@ -51,7 +51,7 @@ export function iconStatusEmbed(client, guild) {
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   const sub = interaction.options.getSubcommand();
   const guild = interaction.guild;
 

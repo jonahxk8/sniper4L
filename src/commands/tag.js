@@ -17,7 +17,7 @@ import { bleedEmbed, personLabel, resolveMember } from '../bleed.js';
 import { milestoneDue, streakDays, tierForMember, totalDays, windowTop } from '../streaks.js';
 import { badgeName, parseBadgeHash, readPrimaryGuild, primaryGuildState } from '../guildTag.js';
 import { checkWhitelisted, canManageRole } from '../permissions.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { colors, makeEmbed, normalizeHex, parseEmbedColor } from '../ui.js';
 import { reconcileGuild } from '../tagReconcile.js';
 import { ownsTagPanel } from '../panel.js';
@@ -219,7 +219,7 @@ export async function execute(interaction, client) {
   const sub = interaction.options.getSubcommand();
   const permissionError = checkWhitelisted(interaction);
   if (permissionError && !['status', 'leaderboard'].includes(sub)) {
-    throw new BotError('MISSING_PERMISSION', permissionError);
+    throw new AuthorizationError(permissionError);
   }
   if (sub === 'config') return showConfig(interaction, client);
   if (sub === 'status') return showStatus(interaction, client);
@@ -281,10 +281,7 @@ export async function handleTagComponent(interaction, client) {
     return;
   }
   const gateError = checkWhitelisted(interaction);
-  if (gateError) {
-    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: gateError, accent: colors.error })], ephemeral: true });
-    return;
-  }
+  if (gateError) throw new AuthorizationError(gateError);
   const config = getTagConfig(guildId) ?? upsertTagConfig(guildId, {});
   if (action === 'role') {
     const roleId = interaction.values[0] ?? null;
@@ -379,10 +376,7 @@ export async function handleTagModal(interaction, client) {
   const [, guildId, ownerId, action] = parts;
   if (guildId !== interaction.guildId || ownerId !== interaction.user.id) return;
   const gateError = checkWhitelisted(interaction);
-  if (gateError) {
-    await interaction.reply({ embeds: [makeEmbed(client, { title: 'Missing permission', description: gateError, accent: colors.error })], ephemeral: true });
-    return;
-  }
+  if (gateError) throw new AuthorizationError(gateError);
   if (action === 'embed-color') {
     const raw = interaction.fields.getTextInputValue('color').trim();
     if (raw && !normalizeHex(raw)) {

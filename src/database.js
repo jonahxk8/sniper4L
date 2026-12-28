@@ -389,6 +389,39 @@ db.exec(`
   );
 `);
 
+// Phase 12 (protected-role guard layer, ported from jonahxk8/guard):
+// additive tables only. Kept in a function so restoring a pre-phase-12
+// database backup re-creates them instead of breaking every guard query
+// until restart. The webhook token lives here (never in guild_settings,
+// so config exports — which dump guild_settings — can never carry it).
+export function ensureGuardTables() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS protected_roles (
+      guild_id TEXT NOT NULL, role_id TEXT NOT NULL,
+      added_by TEXT, created_at INTEGER NOT NULL,
+      PRIMARY KEY (guild_id, role_id)
+    );
+    CREATE TABLE IF NOT EXISTS role_blacklist (
+      guild_id TEXT NOT NULL, user_id TEXT NOT NULL, role_id TEXT NOT NULL,
+      added_by TEXT, created_at INTEGER NOT NULL,
+      PRIMARY KEY (guild_id, user_id, role_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_role_blacklist_guild
+      ON role_blacklist(guild_id, created_at);
+    CREATE TABLE IF NOT EXISTS guard_offences (
+      guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL,
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS log_webhooks (
+      guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL,
+      webhook_id TEXT NOT NULL, webhook_token TEXT,
+      name TEXT, updated_at INTEGER NOT NULL
+    );
+  `);
+}
+ensureGuardTables();
+
 const guildColumns = db.prepare('PRAGMA table_info(guild_tag_member)').all();
 if (!guildColumns.some((column) => column.name === 'wearing_state')) {
   db.exec('ALTER TABLE guild_tag_member ADD COLUMN wearing_state TEXT');
@@ -1263,6 +1296,8 @@ export function replaceDatabaseBytes(bytes) {
   const previous = sqlite;
   sqlite = new SQL.Database(new Uint8Array(bytes));
   try { previous.close(); } catch {}
+  // A backup from before phase 12 has no protected-role tables.
+  ensureGuardTables();
   dirty = true;
   flushDatabase();
 }
@@ -1288,4 +1323,95 @@ export function pruneBotLogs(olderThanMs, now = Date.now()) {
 }
 export function countBotLogs(guildId) {
   return db.prepare('SELECT COUNT(*) AS n FROM bot_logs WHERE guild_id = ?').get(guildId).n;
+}
+
+// --- Phase 12: protected roles, role blacklist, guard offences, log webhook ---
+export function listProtectedRoles(guildId) {
+  return db.prepare(
+    'SELECT * FROM protected_roles WHERE guild_id = ? ORDER BY created_at, role_id',
+  ).all(guildId);
+}
+export function isProtectedRole(guildId, roleId) {
+  return Boolean(db.prepare(
+    'SELECT 1 AS x FROM protected_roles WHERE guild_id = ? AND role_id = ?',
+  ).get(guildId, roleId));
+}
+export function addProtectedRole(guildId, roleId, addedBy = null) {
+  return db.prepare(`INSERT OR IGNORE INTO protected_roles
+    (guild_id, role_id, added_by, created_at) VALUES (?, ?, ?, ?)`)
+    .run(guildId, roleId, addedBy, Date.now()).changes > 0;
+}
+export function removeProtectedRole(guildId, roleId) {
+  return db.prepare('DELETE FROM protected_roles WHERE guild_id = ? AND role_id = ?')
+    .run(guildId, roleId).changes > 0;
+}
+
+export function isRoleBlacklisted(guildId, userId, roleId) {
+  return Boolean(db.prepare(
+    'SELECT 1 AS x FROM role_blacklist WHERE guild_id = ? AND user_id = ? AND role_id = ?',
+  ).get(guildId, userId, roleId));
+}
+export function addRoleBlacklist(guildId, userId, roleId, addedBy = null) {
+  return db.prepare(`INSERT OR IGNORE INTO role_blacklist
+    (guild_id, user_id, role_id, added_by, created_at) VALUES (?, ?, ?, ?, ?)`)
+    .run(guildId, userId, roleId, addedBy, Date.now()).changes > 0;
+}
+export function removeRoleBlacklist(guildId, userId, roleId) {
+  return db.prepare(
+    'DELETE FROM role_blacklist WHERE guild_id = ? AND user_id = ? AND role_id = ?',
+  ).run(guildId, userId, roleId).changes > 0;
+}
+export function listRoleBlacklist(guildId, { limit = 10, offset = 0 } = {}) {
+  const total = db.prepare('SELECT COUNT(*) AS n FROM role_blacklist WHERE guild_id = ?')
+    .get(guildId).n;
+  const rows = db.prepare(`SELECT * FROM role_blacklist WHERE guild_id = ?
+    ORDER BY created_at, user_id, role_id LIMIT ? OFFSET ?`)
+    .all(guildId, Math.min(100, Math.max(1, limit)), Math.max(0, offset));
+  return { rows, total };
+}
+export function countRoleBlacklist(guildId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM role_blacklist WHERE guild_id = ?')
+    .get(guildId).n;
+}
+
+// One offence per unauthorized assignment event (not per role). Returns
+// the new total so the log can flag repeat offenders at 3+.
+export function recordGuardOffence(guildId, userId, now = Date.now()) {
+  db.prepare(`INSERT INTO guard_offences (guild_id, user_id, count, last_at)
+    VALUES (?, ?, 1, ?)
+    ON CONFLICT(guild_id, user_id) DO UPDATE SET
+      count = count + 1, last_at = excluded.last_at`)
+    .run(guildId, userId, now);
+  return getGuardOffenceCount(guildId, userId);
+}
+export function getGuardOffenceCount(guildId, userId) {
+  return db.prepare(
+    'SELECT count FROM guard_offences WHERE guild_id = ? AND user_id = ?',
+  ).get(guildId, userId)?.count ?? 0;
+}
+export function listGuardOffences(guildId, { minCount = 3 } = {}) {
+  return db.prepare(`SELECT * FROM guard_offences
+    WHERE guild_id = ? AND count >= ? ORDER BY count DESC, last_at DESC`)
+    .all(guildId, minCount);
+}
+
+// Cached "<bot name> Logs" webhook for the guild's log channel. The
+// token is a secret: it is only ever read back to construct the webhook
+// client, never logged or exported.
+export function getLogWebhookCache(guildId) {
+  return db.prepare('SELECT * FROM log_webhooks WHERE guild_id = ?').get(guildId) ?? null;
+}
+export function setLogWebhookCache(guildId, { channelId, webhookId, webhookToken = null, name = null }) {
+  db.prepare(`INSERT INTO log_webhooks
+      (guild_id, channel_id, webhook_id, webhook_token, name, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(guild_id) DO UPDATE SET
+      channel_id = excluded.channel_id, webhook_id = excluded.webhook_id,
+      webhook_token = excluded.webhook_token, name = excluded.name,
+      updated_at = excluded.updated_at`)
+    .run(guildId, channelId, webhookId, webhookToken, name, Date.now());
+  return getLogWebhookCache(guildId);
+}
+export function deleteLogWebhookCache(guildId) {
+  return db.prepare('DELETE FROM log_webhooks WHERE guild_id = ?').run(guildId).changes > 0;
 }

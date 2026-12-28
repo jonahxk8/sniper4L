@@ -8,8 +8,10 @@
 //
 // Syntax-form isolation: /help shows slash forms, ,help shows prefix
 // forms. Commands with no prefix form (everything except ,fg / ,help /
-// ,main) appear only in slash help; in prefix help their categories and
-// topics are simply not there (same can't-use reply, no slash syntax).
+// ,main / ,roles / ,guard / ,blacklist) appear only in slash help; in
+// prefix help their categories and topics are simply not there (same
+// can't-use reply, no slash syntax). ,guard is /protect's prefix form
+// because Greed owns ,protect.
 import { canUseGate } from './capabilities.js';
 
 export const CANNOT_USE_COMMAND_ERROR = "You can't use that command.";
@@ -81,7 +83,8 @@ const VOICE_ENTRIES = [
 ];
 
 const GUARD_ENTRIES = [
-  slashOnly('guard status', '/guard status', 'Protection status, preset, sub-toggles, exemptions, allowlist', '/guard status', 'whitelisted'),
+  e('protect', '/protect @role', ',guard @role', 'Protect a role, or stop protecting it (only whitelisted members may assign it)', '/protect @pic', ',guard @pic', 'whitelisted'),
+  slashOnly('guard status', '/guard status', 'Protection status, protected roles, blacklist, preset, exemptions, allowlist', '/guard status', 'whitelisted'),
   slashOnly('guard setup', '/guard setup', 'Save the current server as the guard baseline and enable protection', '/guard setup', 'owner'),
   slashOnly('guard disable', '/guard disable', 'Turn automatic restoration off (baseline is kept)', '/guard disable', 'owner'),
   slashOnly('guard dry-run', '/guard dry-run <on|off>', 'Report what Guard would revert, without changing anything', '/guard dry-run state:on', 'owner'),
@@ -93,6 +96,12 @@ const GUARD_ENTRIES = [
   slashOnly('guard trusted add', '/guard trusted add <bot>', 'Trust a bot/app to edit guarded settings', '/guard trusted add user:@TicketBot', 'owner'),
   slashOnly('guard trusted remove', '/guard trusted remove <bot>', 'Remove a bot/app from trusted bots', '/guard trusted remove user:@TicketBot', 'owner'),
   slashOnly('guard trusted list', '/guard trusted list', 'List trusted bots/apps', '/guard trusted list', 'owner'),
+];
+
+const BLACKLIST_ENTRIES = [
+  e('blacklist add', '/blacklist add @user @role', ',blacklist add @user @role', 'Block a member from a protected role (removed instantly if given it)', '/blacklist add @Alex @pic', ',blacklist add @Alex @pic', 'whitelisted'),
+  e('blacklist remove', '/blacklist remove @user @role', ',blacklist remove @user @role', 'Remove a member from the blacklist for a role', '/blacklist remove @Alex @pic', ',blacklist remove @Alex @pic', 'whitelisted'),
+  e('blacklist list', '/blacklist list', ',blacklist list', 'List blacklist entries (10 per page)', '/blacklist list', ',blacklist list', 'whitelisted'),
 ];
 
 const ICON_ENTRIES = [
@@ -129,7 +138,8 @@ export const HELP_CATEGORIES = Object.freeze([
   { key: 'fg', title: 'FG', summary: 'Personal FG roles', entries: FG_ENTRIES },
   { key: 'tag', title: 'Tag', summary: 'Server tag and rep streaks', entries: TAG_ENTRIES },
   { key: 'voice', title: 'Voice', summary: 'Rep and voice reward roles', entries: VOICE_ENTRIES },
-  { key: 'guard', title: 'Guard', summary: 'Protect server settings and manage the whitelist', entries: GUARD_ENTRIES },
+  { key: 'guard', title: 'Guard', summary: 'Protected roles, antinuke baseline, and the whitelist', entries: GUARD_ENTRIES },
+  { key: 'blacklist', title: 'Blacklist', summary: 'Members blocked from protected roles', entries: BLACKLIST_ENTRIES },
   { key: 'icon', title: 'Icon', summary: 'Cycle the server icon', entries: ICON_ENTRIES },
   { key: 'roles', title: 'Roles', summary: 'Deleted-role cache: bring deleted roles back', entries: ROLES_ENTRIES },
   { key: 'admin', title: 'Admin', summary: 'Setup, config, health checks, logs, and backups', entries: ADMIN_ENTRIES },

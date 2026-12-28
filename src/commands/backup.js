@@ -8,7 +8,7 @@ import {
 } from '../backups.js';
 import { bleedEmbed } from '../bleed.js';
 import { checkGate } from '../capabilities.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { logEvent } from '../logs.js';
 import { colors } from '../ui.js';
 
@@ -42,7 +42,7 @@ const cid = (guildId, userId, action, arg = null) =>
 function assertOwner(interaction) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   if (checkGate(interaction, 'botOwner') !== null) {
-    throw new BotError('MISSING_PERMISSION',
+    throw new AuthorizationError(
       'Only the configured bot owner can use /backup. Backups contain the whole bot database.');
   }
 }

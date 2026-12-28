@@ -9,7 +9,7 @@ import {
   getGuardConfig, getIconConfig, getTagConfig, listIconImages, upsertIconConfig, upsertPersonalRoleConfig,
   upsertRepConfig, upsertTagConfig,
 } from '../database.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { logEvent, logSettings, setLogSettings } from '../logs.js';
 import { checkWhitelisted } from '../permissions.js';
 import { checkGate } from '../capabilities.js';
@@ -357,7 +357,7 @@ async function applySetup(client, guild, state) {
 export async function execute(interaction, client) {
   if (!interaction.guild) throw new BotError('GUILD_ONLY', 'This command is guild-only.');
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   const state = getState(interaction.guild, interaction.user.id);
   state.pendingLines = null;
   const view = setupView(client, interaction.guild, state);
@@ -384,7 +384,7 @@ export async function handleSetupComponent(interaction, client) {
     return;
   }
   const error = checkWhitelisted(interaction);
-  if (error) throw new BotError('MISSING_PERMISSION', error);
+  if (error) throw new AuthorizationError(error);
   if (action === 'close') {
     await interaction.update({
       ...configContainer({
@@ -467,17 +467,10 @@ export async function handleSetupComponent(interaction, client) {
 
   if (action === 'guard-confirm') {
     if (checkGate(interaction, 'owner') !== null) {
-      await interaction.reply({
-        ephemeral: true,
-        embeds: [bleedEmbed(client, {
-          title: 'Owner only',
-          summary: 'Only the server owner or the configured bot owner can save the guard baseline. Everything else from setup was already applied — use "Finish without Guard", or ask the owner to run /guard setup.',
-          alert: true,
-          accent: colors.warning,
-          footer: guild.name,
-        })],
-      });
-      return;
+      // Silent ignore: only the server owner, OWNER_ID, or a staff
+      // admin can save the guard baseline.
+      throw new AuthorizationError(
+        'Only the server owner, the configured bot owner, or a staff admin can save the guard baseline.');
     }
     await interaction.deferUpdate();
     const lines = [...(state.pendingLines ?? [])];

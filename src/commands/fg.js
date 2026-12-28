@@ -5,7 +5,7 @@ import {
 import {
   getFgMain, getPersonalRole, listPersonalShares, setFgMain,
 } from '../database.js';
-import { BotError } from '../errors.js';
+import { AuthorizationError, BotError } from '../errors.js';
 import { bleedEmbed, bleedPayload, personLabel, resolveMember } from '../bleed.js';
 import { messageEmbed } from '../ui.js';
 import {
@@ -175,7 +175,7 @@ export function meEmbed(client, guild, member, days) {
 
 function assertAdmin(guild, member) {
   if (!isFgAdmin(guild, member)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can do that.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can do that.');
   }
 }
 
@@ -209,6 +209,10 @@ export async function execute(interaction, client) {
     }
     case 'create': {
       const targetUser = interaction.options.getUser('member');
+      if (targetUser && targetUser.id !== member.id && !isFgAdmin(guild, member)) {
+        throw new AuthorizationError(
+          'Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can create an FG role for someone else.');
+      }
       const target = targetUser
         ? await guild.members.fetch(targetUser.id).catch(() => null) : member;
       if (!target) throw new BotError('NOT_FOUND', 'That person must be a member of this server first.');
@@ -772,7 +776,7 @@ export async function handleFgModal(interaction, client) {
     return interaction.reply({ embeds: [messageEmbed("This form isn't yours.")], ephemeral: true });
   }
   if (!isFgAdmin(interaction.guild, interaction.member)) {
-    throw new BotError('MISSING_PERMISSION', 'Only the server owner, the configured bot owner, or a whitelisted member can set rank emotes.');
+    throw new AuthorizationError('Only the server owner, the configured bot owner, a staff admin, or a whitelisted member can set rank emotes.');
   }
   const parsed = parseRankEmotes(interaction.fields.getTextInputValue('emotes'));
   if (parsed.error) throw new BotError('BAD_INPUT', parsed.error);
