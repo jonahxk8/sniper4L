@@ -37,6 +37,7 @@ import { personLabel } from './bleed.js';
 import { compactTracking, handleFgMessage, handleFgMessageDelete, startFgServices } from './fgActivity.js';
 import { backfillTagEvents } from './streaks.js';
 import { snapshotDeletedRole } from './deletedRoles.js';
+import { startJarvisServices } from './jarvis.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -99,6 +100,7 @@ client.once(Events.ClientReady, async (c) => {
   startCleanupService(client);
   startStreakService(client);
   startFgServices(client);
+  startJarvisServices(client);
   compactTracking();
   for (const guild of client.guilds.cache.values()) {
     try { backfillTagEvents(guild.id); } catch { /* audit log backfill is best-effort */ }

@@ -422,6 +422,39 @@ export function ensureGuardTables() {
 }
 ensureGuardTables();
 
+// Phase 13 (JARVIS module): additive tables only, same restore-safe
+// pattern as ensureGuardTables. Todos/reminders are per guild+user;
+// persona is per user (it follows them across servers). Todo and
+// reminder text is user-saved content; ask text is never stored.
+export function ensureJarvisTables() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS jarvis_todos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL, done_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_jarvis_todos_user
+      ON jarvis_todos(guild_id, user_id, done, id);
+    CREATE TABLE IF NOT EXISTS jarvis_reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id TEXT NOT NULL, user_id TEXT NOT NULL, channel_id TEXT,
+      text TEXT NOT NULL, due_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, delivered_at INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_jarvis_reminders_due
+      ON jarvis_reminders(delivered_at, due_at);
+    CREATE INDEX IF NOT EXISTS idx_jarvis_reminders_user
+      ON jarvis_reminders(guild_id, user_id, delivered_at, due_at);
+    CREATE TABLE IF NOT EXISTS jarvis_prefs (
+      user_id TEXT PRIMARY KEY, persona TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+ensureJarvisTables();
+
 const guildColumns = db.prepare('PRAGMA table_info(guild_tag_member)').all();
 if (!guildColumns.some((column) => column.name === 'wearing_state')) {
   db.exec('ALTER TABLE guild_tag_member ADD COLUMN wearing_state TEXT');
@@ -1296,8 +1329,10 @@ export function replaceDatabaseBytes(bytes) {
   const previous = sqlite;
   sqlite = new SQL.Database(new Uint8Array(bytes));
   try { previous.close(); } catch {}
-  // A backup from before phase 12 has no protected-role tables.
+  // A backup from before phase 12 has no protected-role tables, and
+  // one from before phase 13 has no Jarvis tables.
   ensureGuardTables();
+  ensureJarvisTables();
   dirty = true;
   flushDatabase();
 }
@@ -1414,4 +1449,93 @@ export function setLogWebhookCache(guildId, { channelId, webhookId, webhookToken
 }
 export function deleteLogWebhookCache(guildId) {
   return db.prepare('DELETE FROM log_webhooks WHERE guild_id = ?').run(guildId).changes > 0;
+}
+
+// --- Phase 13: Jarvis todos, reminders, persona prefs ---
+export function addJarvisTodo(guildId, userId, text, now = Date.now()) {
+  db.prepare(`INSERT INTO jarvis_todos (guild_id, user_id, text, done, created_at)
+    VALUES (?, ?, ?, 0, ?)`).run(guildId, userId, text, now);
+  const id = db.prepare('SELECT last_insert_rowid() AS id').get().id;
+  return db.prepare('SELECT * FROM jarvis_todos WHERE id = ?').get(id);
+}
+export function listJarvisTodos(guildId, userId, { limit = 10, offset = 0 } = {}) {
+  return db.prepare(`SELECT * FROM jarvis_todos
+    WHERE guild_id = ? AND user_id = ?
+    ORDER BY done ASC, id ASC LIMIT ? OFFSET ?`)
+    .all(guildId, userId, Math.min(100, Math.max(1, limit)), Math.max(0, offset));
+}
+export function countJarvisTodos(guildId, userId, { openOnly = false } = {}) {
+  return db.prepare(`SELECT COUNT(*) AS n FROM jarvis_todos
+    WHERE guild_id = ? AND user_id = ?${openOnly ? ' AND done = 0' : ''}`)
+    .get(guildId, userId).n;
+}
+export function setJarvisTodoDone(guildId, userId, id, done, now = Date.now()) {
+  const changed = db.prepare(`UPDATE jarvis_todos
+    SET done = ?, done_at = ? WHERE guild_id = ? AND user_id = ? AND id = ?`)
+    .run(done ? 1 : 0, done ? now : null, guildId, userId, id).changes;
+  if (!changed) return null;
+  return db.prepare('SELECT * FROM jarvis_todos WHERE id = ?').get(id);
+}
+export function removeJarvisTodo(guildId, userId, id) {
+  return db.prepare('DELETE FROM jarvis_todos WHERE guild_id = ? AND user_id = ? AND id = ?')
+    .run(guildId, userId, id).changes > 0;
+}
+export function clearJarvisTodos(guildId, userId, scope = 'done') {
+  return scope === 'all'
+    ? db.prepare('DELETE FROM jarvis_todos WHERE guild_id = ? AND user_id = ?')
+      .run(guildId, userId).changes
+    : db.prepare('DELETE FROM jarvis_todos WHERE guild_id = ? AND user_id = ? AND done = 1')
+      .run(guildId, userId).changes;
+}
+
+export function addJarvisReminder(guildId, userId, channelId, text, dueAt, now = Date.now()) {
+  db.prepare(`INSERT INTO jarvis_reminders
+    (guild_id, user_id, channel_id, text, due_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(guildId, userId, channelId ?? null, text, dueAt, now);
+  const id = db.prepare('SELECT last_insert_rowid() AS id').get().id;
+  return db.prepare('SELECT * FROM jarvis_reminders WHERE id = ?').get(id);
+}
+export function listJarvisReminders(guildId, userId) {
+  return db.prepare(`SELECT * FROM jarvis_reminders
+    WHERE guild_id = ? AND user_id = ? AND delivered_at IS NULL
+    ORDER BY due_at ASC, id ASC`).all(guildId, userId);
+}
+export function listDueJarvisReminders(now = Date.now(), limit = 50) {
+  return db.prepare(`SELECT * FROM jarvis_reminders
+    WHERE delivered_at IS NULL AND due_at <= ?
+    ORDER BY due_at ASC, id ASC LIMIT ?`).all(now, Math.min(200, Math.max(1, limit)));
+}
+export function cancelJarvisReminder(guildId, userId, id) {
+  return db.prepare(`DELETE FROM jarvis_reminders
+    WHERE guild_id = ? AND user_id = ? AND id = ? AND delivered_at IS NULL`)
+    .run(guildId, userId, id).changes > 0;
+}
+// One delivery attempt. Returns true when the reminder is finished
+// (delivered, or given up after 5 failed attempts).
+export function markJarvisReminderDelivered(id, { delivered, now = Date.now() } = {}) {
+  const row = db.prepare('SELECT * FROM jarvis_reminders WHERE id = ?').get(id);
+  if (!row || row.delivered_at) return false;
+  const attempts = (row.attempts ?? 0) + 1;
+  if (delivered || attempts >= 5) {
+    db.prepare('UPDATE jarvis_reminders SET delivered_at = ?, attempts = ? WHERE id = ?')
+      .run(now, attempts, id);
+    return true;
+  }
+  db.prepare('UPDATE jarvis_reminders SET attempts = ? WHERE id = ?').run(attempts, id);
+  return false;
+}
+export function pruneJarvisReminders(cutoffMs) {
+  return db.prepare('DELETE FROM jarvis_reminders WHERE delivered_at IS NOT NULL AND delivered_at < ?')
+    .run(cutoffMs).changes;
+}
+
+export function getJarvisPersona(userId) {
+  return db.prepare('SELECT persona FROM jarvis_prefs WHERE user_id = ?')
+    .get(userId)?.persona ?? null;
+}
+export function setJarvisPersona(userId, persona, now = Date.now()) {
+  db.prepare(`INSERT INTO jarvis_prefs (user_id, persona, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET persona = excluded.persona,
+      updated_at = excluded.updated_at`).run(userId, persona, now);
+  return persona;
 }

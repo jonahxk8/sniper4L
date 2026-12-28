@@ -34,6 +34,7 @@ import { protectedGuardStatus } from '../protectedRoles.js';
 import { repThanksPreview, repThanksSettings, setRepThanksSettings } from '../repThanks.js';
 import { formatGrace, reppingSettings, setReppingSettings } from '../repping.js';
 import { deletedRoleSettings, setDeletedRoleSettings } from '../deletedRoles.js';
+import { jarvisSettings, setJarvisSettings } from '../jarvis.js';
 
 export const CATEGORIES = Object.freeze([
   { value: 'tag', label: 'Server Tag', description: 'Tag detection, reward role, logs' },
@@ -41,12 +42,13 @@ export const CATEGORIES = Object.freeze([
   { value: 'voice', label: 'Voice Rewards', description: 'Top 10 VC and Vanity VC (separate roles)' },
   { value: 'guard', label: 'Guard', description: 'Audit-log protection and allowlist' },
   { value: 'icon', label: 'Icon Cycler', description: 'Cycle server icon images/GIFs' },
+  { value: 'jarvis', label: 'Jarvis', description: 'Ask Jarvis: weather, Wikipedia, todos, reminders' },
   { value: 'logs', label: 'Logs', description: 'Log channel and event categories' },
 ]);
 
 export const data = new SlashCommandBuilder()
   .setName('config')
-  .setDescription('Open the config panel (Tag, FG Roles, Voice, Guard, Icon)');
+  .setDescription('Open the config panel (Tag, FG Roles, Voice, Guard, Icon, Jarvis)');
 
 const cid = (guildId, userId, category, action) => `cfg:${guildId}:${userId}:${category}:${action}`;
 const btn = (guildId, userId, category, action, label, style = ButtonStyle.Secondary) =>
@@ -85,6 +87,7 @@ function homeView(client, guild, userId) {
       { name: 'Voice Rewards', on: Boolean(rep?.top10_daily_enabled || rep?.top10_weekly_enabled || rep?.vanity_vc_enabled), subtext: 'Top 10 VC and Vanity VC are separate roles' },
       { name: 'Guard', on: Boolean(guard?.enabled), subtext: isGuardDryRun(guild.id) ? 'Dry run on' : null },
       { name: 'Icon Cycler', on: Boolean(icon.enabled), subtext: `${listIconImages(guild.id).length} icons saved` },
+      { name: 'Jarvis', on: jarvisSettings(guild.id).enabled, subtext: 'Say "rnk ..." — no prefix needed; everyone can use it' },
       { name: 'Logs', on: Boolean(logSettings(guild.id).channelId), subtext: logSettings(guild.id).channelId ? `<#${logSettings(guild.id).channelId}>` : 'No log channel set' },
     ],
     select: { customId: cid(guild.id, userId, 'home', 'category'), placeholder: 'Edit a module', options: CATEGORIES },
@@ -445,6 +448,35 @@ function iconView(client, guild, userId) {
   });
 }
 
+function jarvisView(client, guild, userId) {
+  const settings = jarvisSettings(guild.id);
+  const personaName = settings.defaultPersona === 'friday' ? 'FRIDAY' : 'JARVIS';
+  return configContainer({
+    title: 'Jarvis', icon: '🤖',
+    description: 'Everyone can ask by saying my name — "rnk weather in Los Angeles" — no prefix needed ("jarvis ...", /jarvis ask, and ,jarvis <ask> work too): time, weather, Wikipedia, definitions, news, jokes, todos, reminders, and YouTube/Maps/website links. Ask text is never logged or stored; todos and reminders are saved per member.',
+    modules: [
+      { name: 'Jarvis', on: settings.enabled, subtext: settings.enabled ? 'On for everyone' : 'Off — /jarvis and ,jarvis reply that Jarvis is off' },
+      { name: 'Wake Word', on: settings.wakeWord, subtext: settings.wakeWord ? 'Say "rnk ..." or "jarvis ..." — no prefix needed' : 'Off — only /jarvis and ,jarvis work' },
+      { name: 'FRIDAY Default', on: settings.defaultPersona === 'friday', subtext: `New members greet ${personaName}; anyone can switch their own with /jarvis persona` },
+    ],
+    select: { customId: cid(guild.id, userId, 'jarvis', 'module'), placeholder: 'Edit a module', options: [
+      { label: settings.enabled ? 'Turn Jarvis Off' : 'Turn Jarvis On', value: 'toggle-enabled' },
+      { label: settings.wakeWord ? 'Turn Wake Word Off' : 'Turn Wake Word On', value: 'toggle-wake' },
+      { label: 'Default Persona: JARVIS', value: 'persona-jarvis' },
+      { label: 'Default Persona: FRIDAY', value: 'persona-friday' },
+    ] },
+    rows: [
+      row(`Jarvis: ${settings.enabled ? 'On' : 'Off'}`, 'Master switch for the assistant in this server',
+        toggleButton(cid(guild.id, userId, 'jarvis', 'toggle-enabled'), settings.enabled)),
+      row(`Wake Word: ${settings.wakeWord ? 'On' : 'Off'}`, 'Members say "rnk ..." with no prefix; off means /jarvis and ,jarvis only',
+        toggleButton(cid(guild.id, userId, 'jarvis', 'toggle-wake'), settings.wakeWord)),
+      row(`Default Persona: ${personaName}`, 'Greeting persona for members who have not picked their own',
+        editButton(cid(guild.id, userId, 'jarvis', 'persona-cycle'), personaName)),
+    ],
+    footer: guild.name, backButton: backBtn(guild, userId, 'jarvis'),
+  });
+}
+
 function logsView(client, guild, userId) {
   const settings = logSettings(guild.id);
   return configContainer({
@@ -463,7 +495,7 @@ function logsView(client, guild, userId) {
     footer: guild.name, backButton: backBtn(guild, userId, 'logs'),
   });
 }
-const VIEWS = { home: homeView, tag: tagView, rep: repView, voice: voiceView, guard: guardView, icon: iconView, logs: logsView };
+const VIEWS = { home: homeView, tag: tagView, rep: repView, voice: voiceView, guard: guardView, icon: iconView, jarvis: jarvisView, logs: logsView };
 
 export function configView(category, client, guild, userId) {
   try {
@@ -799,6 +831,21 @@ export async function handleConfigComponent(interaction, client) {
     if (!key) return;
     setGuardSettings(guild.id, { [key]: interaction.values ?? [] });
     return show('guard-exempt');
+  }
+
+  if (category === 'jarvis') {
+    if (action === 'toggle-enabled') {
+      setJarvisSettings(guild.id, { enabled: !jarvisSettings(guild.id).enabled });
+    } else if (action === 'toggle-wake') {
+      setJarvisSettings(guild.id, { wakeWord: !jarvisSettings(guild.id).wakeWord });
+    } else if (action === 'persona-jarvis' || action === 'persona-friday') {
+      setJarvisSettings(guild.id, { defaultPersona: action.slice(8) });
+    } else if (action === 'persona-cycle') {
+      setJarvisSettings(guild.id, {
+        defaultPersona: jarvisSettings(guild.id).defaultPersona === 'friday' ? 'jarvis' : 'friday',
+      });
+    } else return;
+    return show('jarvis');
   }
 
   if (category === 'icon') {

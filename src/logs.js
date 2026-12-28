@@ -6,10 +6,11 @@ import {
 import { bleedPayload, personLabel } from './bleed.js';
 
 // Per-guild log channel + per-category toggles (item 15). Categories:
-// guard, roles, icon, milestones, backup, doctor, tag.
+// guard, roles, icon, milestones, backup, doctor, tag, jarvis
+// (jarvis entries carry the intent name only, never ask text).
 export const LOG_CATEGORIES = Object.freeze([
   'guard', 'roles', 'icon', 'milestones', 'backup', 'doctor', 'tag',
-  'config', 'setup', 'voice', 'errors', 'system', 'commands',
+  'config', 'setup', 'voice', 'errors', 'system', 'commands', 'jarvis',
 ]);
 const DEFAULTS = Object.freeze({
   channelId: null,

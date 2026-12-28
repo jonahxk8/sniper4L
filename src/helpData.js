@@ -8,7 +8,7 @@
 //
 // Syntax-form isolation: /help shows slash forms, ,help shows prefix
 // forms. Commands with no prefix form (everything except ,fg / ,help /
-// ,main / ,roles / ,guard / ,blacklist) appear only in slash help; in
+// ,main / ,roles / ,guard / ,blacklist / ,jarvis) appear only in slash help; in
 // prefix help their categories and topics are simply not there (same
 // can't-use reply, no slash syntax). ,guard is /protect's prefix form
 // because Greed owns ,protect.
@@ -121,8 +121,16 @@ const ROLES_ENTRIES = [
   e('roles restore', '/roles restore <id|name>', ',roles restore <id|name>', 'Bring back a deleted role with its members', '/roles restore 3', ',roles restore 3', 'whitelisted'),
 ];
 
+const JARVIS_ENTRIES = [
+  e('jarvis ask', '/jarvis ask <query>', 'rnk <ask>', 'Say my name, no prefix: time, weather, Wikipedia, definitions, news, jokes, links (also ,jarvis <ask>)', '/jarvis ask weather in Los Angeles', 'rnk weather in Los Angeles', 'everyone'),
+  e('jarvis todo', '/jarvis todo-add|todo-list|todo-done|todo-remove|todo-clear', 'rnk remember to <thing>', 'Todos rnk remembers for you (list, done, remove, clear)', '/jarvis todo-list', 'rnk todo list', 'everyone'),
+  e('jarvis remind', '/jarvis remind <in> <text>', 'rnk remind me in 10m to <thing>', 'Set a reminder (10m, 2h, 1d); list/cancel pending ones', '/jarvis remind in:10m text:stretch', 'rnk remind me in 10m to stretch', 'everyone'),
+  e('jarvis persona', '/jarvis persona [name]', 'rnk switch to friday', 'Switch greeting persona between JARVIS and FRIDAY', '/jarvis persona name:friday', 'rnk switch to friday', 'everyone'),
+  e('jarvis help', '/jarvis help', 'rnk help', 'What rnk can do — just say my name', '/jarvis help', 'rnk help', 'everyone'),
+];
+
 const ADMIN_ENTRIES = [
-  slashOnly('config', '/config', 'Config panels for Tag, FG Roles, Voice, Guard, Icon, and Logs', '/config', 'whitelisted'),
+  slashOnly('config', '/config', 'Config panels for Tag, FG Roles, Voice, Guard, Icon, Jarvis, and Logs', '/config', 'whitelisted'),
   slashOnly('setup', '/setup', 'Guided setup wizard: log channel plus module toggles', '/setup', 'whitelisted'),
   slashOnly('doctor', '/doctor', 'Health check: permissions, hierarchy, audit log, storage, config', '/doctor', 'whitelisted'),
   slashOnly('logs view', '/logs view [category] [page]', 'Audit log of everything the bot did or detected', '/logs view', 'whitelisted'),
@@ -141,6 +149,7 @@ export const HELP_CATEGORIES = Object.freeze([
   { key: 'guard', title: 'Guard', summary: 'Protected roles, antinuke baseline, and the whitelist', entries: GUARD_ENTRIES },
   { key: 'blacklist', title: 'Blacklist', summary: 'Members blocked from protected roles', entries: BLACKLIST_ENTRIES },
   { key: 'icon', title: 'Icon', summary: 'Cycle the server icon', entries: ICON_ENTRIES },
+  { key: 'jarvis', title: 'Jarvis', summary: 'Say "rnk ...": weather, Wikipedia, todos, reminders', entries: JARVIS_ENTRIES },
   { key: 'roles', title: 'Roles', summary: 'Deleted-role cache: bring deleted roles back', entries: ROLES_ENTRIES },
   { key: 'admin', title: 'Admin', summary: 'Setup, config, health checks, logs, and backups', entries: ADMIN_ENTRIES },
 ]);
