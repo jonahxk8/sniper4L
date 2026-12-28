@@ -103,8 +103,9 @@ const logAggregator = new EventAggregator({
     if (!pending) return;
     const { client, guild } = pending;
     const settings = logSettings(guildId);
-    if (!settings.channelId || settings.categories[category] === false) return;
-    const channel = await guild.channels.fetch(settings.channelId).catch(() => null);
+    const channelId = pending.channelId ?? settings.channelId;
+    if (!channelId || settings.categories[category] === false) return;
+    const channel = await guild.channels.fetch(channelId).catch(() => null);
     if (!channel?.isTextBased()) return;
     const payloadMsg = {
       embeds: [bleedEmbed(client, {
@@ -153,6 +154,7 @@ function labelOf(person, fallbackId) {
 export function logEvent(client, guild, category, {
   title, summary, fields = [], alert = false, action = null,
   actor = null, actorId = null, target = null, targetId = null, details = null,
+  channelId = null,
 } = {}) {
   try {
     const cleanSummary = redactSecrets(String(summary ?? title ?? 'Event'));
@@ -173,9 +175,12 @@ export function logEvent(client, guild, category, {
   }
   if (!guild) return;
   const settings = logSettings(guild.id);
-  if (!settings.channelId || settings.categories[category] === false) return;
+  // channelId overrides the general log channel for this event only (e.g.
+  // tag adopt/drop logs go to the tag log channel); general bot logs keep
+  // using their own settings.
+  if (!(channelId ?? settings.channelId) || settings.categories[category] === false) return;
   const key = `${guild.id}:${category}`;
-  pendingLogs.set(key, { client, guild });
+  pendingLogs.set(key, { client, guild, channelId });
   logAggregator.add(key, {
     title: redactSecrets(String(title ?? category)), summary: redactSecrets(String(summary ?? '')),
     fields, alert, guildName: guild.name, dedupeKey: `${title}|${summary}`,

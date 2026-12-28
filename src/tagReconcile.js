@@ -1,5 +1,8 @@
 import { Collection } from 'discord.js';
-import { db, getTagConfig, getTagMember, upsertTagConfig, upsertTagMember } from './database.js';
+import {
+  db, getTagConfig, getTagMember, tagAnnouncementChannelId, tagLogChannelId,
+  upsertTagConfig, upsertTagMember,
+} from './database.js';
 import { personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
 import {
@@ -24,8 +27,9 @@ export function acquireLock(map, key) {
 }
 
 async function sendLog(guild, config, embed) {
-  if (!config?.log_channel_id) return;
-  const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);
+  const channelId = tagLogChannelId(config);
+  if (!channelId) return;
+  const channel = await guild.channels.fetch(channelId).catch(() => null);
   if (channel?.isTextBased()) await channel.send({ embeds: [embed] }).catch(() => {});
 }
 
@@ -123,7 +127,8 @@ async function reconcileMember(client, guild, member) {
         }
       }
       if (config.adoption_message) {
-        const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);
+        const channelId = tagAnnouncementChannelId(config);
+        const channel = channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
         if (channel?.isTextBased()) {
           const text = buildAdoptionMessage(config.adoption_message, {
             user: fresh,
@@ -143,6 +148,7 @@ async function reconcileMember(client, guild, member) {
       }
       if (config.log_adopt_drop) {
         logEvent(client, guild, 'tag', {
+          channelId: tagLogChannelId(config),
           title: 'Server tag adopted',
           summary: `${personLabel(fresh)} adopted the **${guild.name}** tag${primary.tag ? ` (**${primary.tag}**)` : ''}.`,
           fields: [
@@ -190,6 +196,7 @@ async function reconcileMember(client, guild, member) {
       if (config.log_adopt_drop) {
         const reason = state === 'removed' ? 'removed their tag' : 'switched to another server tag';
         logEvent(client, guild, 'tag', {
+          channelId: tagLogChannelId(config),
           title: 'Server tag dropped',
           summary: `${personLabel(fresh)} ${reason} in **${guild.name}**, ending a ${endedStreakDays}d streak. Their rep roles expire in 3 hours unless they re-adopt.`,
           fields: [

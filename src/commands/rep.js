@@ -82,7 +82,7 @@ function roleEmbed(client, guild, config) {
       { name: 'Rep role', value: rep ? `<@&${rep.id}> (${config.rep_role_enabled ? 'On' : 'Off'})` : 'Not created', inline: true },
       { name: 'Vanity VC reward', value: vanity ? `<@&${vanity.id}> (${config.vanity_vc_enabled ? 'On' : 'Off'})` : 'Not created', inline: true },
       { name: 'Vanity code', value: config.vanity_code ?? 'Not set', inline: true },
-      { name: 'Vanity thank-you channel', value: config.vanity_announcement_channel_id ? `<#${config.vanity_announcement_channel_id}>` : 'Server Tag log channel or DM', inline: true },
+      { name: 'Vanity thank-you channel', value: config.vanity_announcement_channel_id ? `<#${config.vanity_announcement_channel_id}>` : 'Server Tag announcement channel or DM', inline: true },
       { name: 'Daily Top 10', value: config.top10_daily_enabled ? 'On' : 'Off', inline: true },
       { name: 'Weekly Top 10', value: config.top10_weekly_enabled ? 'On' : 'Off', inline: true },
       { name: 'Top 10 VC role', value: top10 ? `<@&${top10.id}>` : 'Not created', inline: true },

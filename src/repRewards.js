@@ -2,6 +2,7 @@ import { PermissionFlagsBits } from 'discord.js';
 import {
   deleteRepRoleGrant,
   getTagConfig,
+  tagAnnouncementChannelId,
   getRepConfig,
   getRepRoleGrant,
   isRepRoleSuspended,
@@ -246,7 +247,9 @@ export async function reconcileVanityRep(client, guild, member, matchesVanity) {
   if (!added) return;
 
   const tagConfig = getTagConfig(guild.id);
-  const channelId = config.vanity_announcement_channel_id ?? tagConfig?.log_channel_id;
+  // Vanity thank-you fallback: vanity channel -> tag announcement channel
+  // (which itself falls back to the tag log channel) -> DM below.
+  const channelId = config.vanity_announcement_channel_id ?? tagAnnouncementChannelId(tagConfig);
   const channel = channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
   const message = buildAdoptionMessage(config.vanity_message, {
     user: member,

@@ -11,7 +11,9 @@ import {
   TextInputStyle,
   PermissionFlagsBits,
 } from 'discord.js';
-import { getTagConfig, getTagMember, listMilestoneGrants, upsertTagConfig } from '../database.js';
+import {
+  getTagConfig, getTagMember, listMilestoneGrants, tagAnnouncementChannelId, upsertTagConfig,
+} from '../database.js';
 import { bleedEmbed, personLabel, resolveMember } from '../bleed.js';
 import { leaderboard, milestoneDue, streakDays, tierForMember, totalDays, weeklyTop } from '../streaks.js';
 import { badgeName, parseBadgeHash, readPrimaryGuild, primaryGuildState } from '../guildTag.js';
@@ -46,7 +48,9 @@ function accentFromConfig(config) {
 
 function panelEmbed(client, guild, config) {
   const role = config?.reward_role_id ? guild.roles.cache.get(config.reward_role_id) : null;
-  const channel = config?.log_channel_id ? guild.channels.cache.get(config.log_channel_id) : null;
+  const logChannel = config?.log_channel_id ? guild.channels.cache.get(config.log_channel_id) : null;
+  const announcementId = tagAnnouncementChannelId(config);
+  const announcementChannel = announcementId ? guild.channels.cache.get(announcementId) : null;
   return makeEmbed(client, {
     title: 'Server Tag config',
     description: 'Configure detection, rewards, and logging for this server.',
@@ -54,7 +58,8 @@ function panelEmbed(client, guild, config) {
     fields: [
       { name: 'System', value: config?.enabled ? 'On' : 'Off', inline: true },
       { name: 'Reward role', value: role ? `<@&${role.id}>` : 'Not set', inline: true },
-      { name: 'Log channel', value: channel ? `<#${channel.id}>` : 'Not set', inline: true },
+      { name: 'Announcement channel', value: config?.announcement_channel_id && announcementChannel ? `<#${announcementChannel.id}>` : announcementChannel ? `Using log channel <#${announcementChannel.id}>` : 'Not set', inline: true },
+      { name: 'Log channel', value: logChannel ? `<#${logChannel.id}>` : 'Not set', inline: true },
       { name: 'Adoption message', value: config?.adoption_message ? 'Configured' : 'Not set', inline: true },
       { name: 'Remove on drop', value: config?.remove_on_drop ? 'On' : 'Off', inline: true },
       { name: 'Adopt/drop logs', value: config?.log_adopt_drop ? 'On' : 'Off', inline: true },
@@ -78,8 +83,16 @@ export function panelComponents(guildId, userId, config) {
     ),
     new ActionRowBuilder().addComponents(
       new ChannelSelectMenuBuilder()
-        .setCustomId(ownCustomId(guildId, userId, 'channel'))
-        .setPlaceholder('Pick the announcement/log channel')
+        .setCustomId(ownCustomId(guildId, userId, 'announcement-channel'))
+        .setPlaceholder('Pick the announcement channel')
+        .setMinValues(0)
+        .setMaxValues(1)
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+    ),
+    new ActionRowBuilder().addComponents(
+      new ChannelSelectMenuBuilder()
+        .setCustomId(ownCustomId(guildId, userId, 'log-channel'))
+        .setPlaceholder('Pick the log channel')
         .setMinValues(0)
         .setMaxValues(1)
         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
@@ -274,7 +287,9 @@ export async function handleTagComponent(interaction, client) {
       if (!check.ok) throw new BotError('ROLE_HIERARCHY', check.reason);
     }
     upsertTagConfig(guildId, { reward_role_id: roleId });
-  } else if (action === 'channel') {
+  } else if (action === 'announcement-channel') {
+    upsertTagConfig(guildId, { announcement_channel_id: interaction.values[0] ?? null });
+  } else if (action === 'log-channel' || action === 'channel') {
     upsertTagConfig(guildId, { log_channel_id: interaction.values[0] ?? null });
   } else if (action === 'toggle-system') {
     upsertTagConfig(guildId, { enabled: !config.enabled });
@@ -292,7 +307,7 @@ export async function handleTagComponent(interaction, client) {
     await interaction.update({
       embeds: [makeEmbed(client, {
         title: 'Clear Server Tag config?',
-        description: 'This turns off the system and clears the reward role, log channel, adoption message, toggles, and tracked tag observations.',
+        description: 'This turns off the system and clears the reward role, announcement and log channels, adoption message, toggles, and tracked tag observations.',
         accent: colors.warning,
       })],
       components: [new ActionRowBuilder().addComponents(
@@ -307,6 +322,7 @@ export async function handleTagComponent(interaction, client) {
       enabled: 0,
       reward_role_id: null,
       log_channel_id: null,
+      announcement_channel_id: null,
       adoption_message: null,
       remove_on_drop: 1,
       log_adopt_drop: 1,

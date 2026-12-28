@@ -6,7 +6,7 @@ import { configContainer } from '../configStyle.js';
 import { markBotAction } from '../botActions.js';
 import { bleedEmbed } from '../bleed.js';
 import {
-  getGuardConfig, getIconConfig, listIconImages, upsertIconConfig, upsertPersonalRoleConfig,
+  getGuardConfig, getIconConfig, getTagConfig, listIconImages, upsertIconConfig, upsertPersonalRoleConfig,
   upsertRepConfig, upsertTagConfig,
 } from '../database.js';
 import { BotError } from '../errors.js';
@@ -52,6 +52,11 @@ function freshState(guild, userId) {
     toggles: { tag: true, rep: true, voice: true, guard: true, icon: false },
     channelId: logs.channelId && guild.channels.cache.has(logs.channelId)
       ? logs.channelId : null,
+    // Optional: public adoption announcements. Unset = same as log channel.
+    announcementChannelId: (() => {
+      const id = getTagConfig(guild.id)?.announcement_channel_id;
+      return id && guild.channels.cache.has(id) ? id : null;
+    })(),
     createChannel: false,
     pendingLines: null,
     expiresAt: Date.now() + STATE_TTL_MS,
@@ -87,6 +92,8 @@ function setupView(client, guild, state) {
   const channelValue = state.channelId
     ? `<#${state.channelId}>`
     : state.createChannel ? 'Will create #bot-logs on Done' : 'Not set';
+  const announcementValue = state.announcementChannelId
+    ? `<#${state.announcementChannelId}>` : 'Same as log channel';
   return configContainer({
     title: 'Setup',
     description: `Set up **${guild.name}** in one panel. Off means skip — existing settings are left alone. Safe to re-run.`,
@@ -112,12 +119,23 @@ function setupView(client, guild, state) {
         .setCustomId(cid(guild.id, state.userId, 'create-channel'))
         .setLabel('Create log channel')
         .setStyle(ButtonStyle.Secondary),
+    }, {
+      label: `Announcement channel — ${announcementValue}`,
+      subtext: 'Optional: public adoption/thank-you messages. Leave unset to use the log channel.',
     }],
     extraRows: [
       new ActionRowBuilder().addComponents(
         new ChannelSelectMenuBuilder()
           .setCustomId(cid(guild.id, state.userId, 'channel'))
           .setPlaceholder('Pick the log channel')
+          .setMinValues(0)
+          .setMaxValues(1)
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+      ),
+      new ActionRowBuilder().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(cid(guild.id, state.userId, 'announcement-channel'))
+          .setPlaceholder('Pick the announcement channel (optional)')
           .setMinValues(0)
           .setMaxValues(1)
           .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
@@ -272,6 +290,8 @@ async function applySetup(client, guild, state) {
     await step('Server Tag', async () => {
       const patch = { enabled: 1 };
       if (logChannel) patch.log_channel_id = logChannel.id;
+      // Announcement defaults to the log channel when not picked separately.
+      patch.announcement_channel_id = state.announcementChannelId ?? logChannel?.id ?? null;
       if (repRole) patch.reward_role_id = repRole.id;
       upsertTagConfig(guild.id, patch);
       lines.push({
@@ -380,6 +400,10 @@ export async function handleSetupComponent(interaction, client) {
   if (action === 'channel') {
     state.channelId = interaction.values?.[0] ?? null;
     if (state.channelId) state.createChannel = false;
+    return showSetup();
+  }
+  if (action === 'announcement-channel') {
+    state.announcementChannelId = interaction.values?.[0] ?? null;
     return showSetup();
   }
   if (action === 'create-channel') {

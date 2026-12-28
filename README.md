@@ -15,7 +15,7 @@
 
 ## Server Tags
 
-Run `/tag config` as a server administrator. The bot can detect members wearing this server's Guild Tag, grant a configured reward role, send adoption messages, and log adopt/drop events.
+Run `/tag config` as a server administrator. The bot can detect members wearing this server's Guild Tag, grant a configured reward role, send adoption messages, and log adopt/drop events. The **announcement channel** (public adoption/thank-you messages) and the **log channel** (adopt/drop logs) are separate settings in `/config` > Server Tag, `/tag config`, and `/setup`; if no announcement channel is picked, announcements fall back to the log channel.
 
 The bot cannot create or change a server's tag and cannot force anyone to wear one. Tag changes in Server Settings must be re-adopted by members. Owners need 3 Server Boosts in the Server Tags perk. Extra badge packs require additional boosts: Pet 3, Plant 3, Creepy Crawlies 2, and Flex 5. Legacy badge types remain visible for members who have them.
 
@@ -25,7 +25,7 @@ Use `/tag status [member]` to inspect identity state and `/tag sync` to reconcil
 
 Each guild has independent settings. Run `/rep setup` to create the `Vanity VC`, Server Tag `Rep`, and `Top 10 VC` roles. `/rep config` controls the vanity-status reward, Rep role grants, daily and weekly awards, and the abuse threshold/window. Set `vanity_code` and enable `vanity_vc` to award the Vanity VC role to members whose Custom Status contains `/<code>`. `/rep role vanity-vc`, `/rep role rep`, and `/rep role top10` customize the roles' names, colors, hoist, and mentionability.
 
-Vanity-status and Server Tag rewards are separate: each adoption sends its own thank-you message, using the configured vanity channel or the Server Tag log channel as a fallback. Tag wearers receive the Rep role when they adopt this server's tag. On a confirmed drop, a bot-granted Rep role is kept for three hours; re-adoption cancels that expiry. The bot tracks which roles it granted and will not remove a role that was already held manually. Disabling vanity rewards immediately removes tracked bot-granted Vanity VC roles.
+Vanity-status and Server Tag rewards are separate: each adoption sends its own thank-you message, using the configured vanity channel, or the Server Tag announcement channel (then log channel, then DM) as a fallback. Tag wearers receive the Rep role when they adopt this server's tag. On a confirmed drop, a bot-granted Rep role is kept for three hours; re-adoption cancels that expiry. The bot tracks which roles it granted and will not remove a role that was already held manually. Disabling vanity rewards immediately removes tracked bot-granted Vanity VC roles.
 
 Daily Top 10 ranks connected voice time during the previous Pacific calendar day. Weekly Top 10 ranks the previous Monday-Sunday period. Bots and AFK channels are excluded; daily and weekly winners share one role, so its membership can be the union of both lists. The role is explicitly allowed to join voice channels and moderate mute/deafen/move actions, including channels with server-wide locked access. User-specific channel denies may still override the role.
 

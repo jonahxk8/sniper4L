@@ -5,7 +5,7 @@ import {
 } from 'discord.js';
 import {
   getGuardConfig, getGuildSetting, getRepConfig, getTagConfig, listIconImages,
-  setGuildSetting, upsertGuardConfig, upsertIconConfig, upsertPersonalRoleConfig,
+  setGuildSetting, tagAnnouncementChannelId, upsertGuardConfig, upsertIconConfig, upsertPersonalRoleConfig,
   upsertRepConfig, upsertTagConfig,
 } from '../database.js';
 import { personLabel, resolveMember } from '../bleed.js';
@@ -110,12 +110,16 @@ function tagView(client, guild, userId) {
         .setCustomId(cid(guild.id, userId, 'tag', 'role')).setPlaceholder('Pick the reward role')
         .setMinValues(0).setMaxValues(1)),
       new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder()
-        .setCustomId(cid(guild.id, userId, 'tag', 'channel')).setPlaceholder('Pick the announcement/log channel')
+        .setCustomId(cid(guild.id, userId, 'tag', 'announcement-channel')).setPlaceholder('Pick the announcement channel')
+        .setMinValues(0).setMaxValues(1).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
+      new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder()
+        .setCustomId(cid(guild.id, userId, 'tag', 'log-channel')).setPlaceholder('Pick the log channel')
         .setMinValues(0).setMaxValues(1).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
     ],
     rows: [
       row(`Reward Role: ${roleMention(guild, config.reward_role_id)}`, 'Granted to members wearing the tag', toggleButton(cid(guild.id, userId, 'tag', 'toggle-system'), Boolean(config.enabled))),
-      row(`Log Channel: ${config.log_channel_id ? `<#${config.log_channel_id}>` : 'Not set'}`, 'Adoption messages and adopt/drop logs', editButton(cid(guild.id, userId, 'tag', 'message'), '✎ Edit')),
+      row(`Announcement Channel: ${config.announcement_channel_id ? `<#${config.announcement_channel_id}>` : tagAnnouncementChannelId(config) ? `Using log channel <#${tagAnnouncementChannelId(config)}>` : 'Not set'}`, 'Public adoption/thank-you messages. Clear the picker to fall back to the log channel.', editButton(cid(guild.id, userId, 'tag', 'message'), '✎ Edit')),
+      row(`Log Channel: ${config.log_channel_id ? `<#${config.log_channel_id}>` : 'Not set'}`, 'Adopt/drop logs only', toggleButton(cid(guild.id, userId, 'tag', 'toggle-log'), Boolean(config.log_adopt_drop))),
     ],
     footer: guild.name, backButton: backBtn(guild, userId, 'tag'),
   });
@@ -389,7 +393,8 @@ export async function handleConfigComponent(interaction, client) {
   if (category === 'tag') {
     const config = getTagConfig(guild.id) ?? upsertTagConfig(guild.id, {});
     if (action === 'role') upsertTagConfig(guild.id, { reward_role_id: interaction.values[0] ?? null });
-    else if (action === 'channel') upsertTagConfig(guild.id, { log_channel_id: interaction.values[0] ?? null });
+    else if (action === 'announcement-channel') upsertTagConfig(guild.id, { announcement_channel_id: interaction.values[0] ?? null });
+    else if (action === 'log-channel' || action === 'channel') upsertTagConfig(guild.id, { log_channel_id: interaction.values[0] ?? null });
     else if (action === 'toggle-system') upsertTagConfig(guild.id, { enabled: !config.enabled });
     else if (action === 'toggle-drop') upsertTagConfig(guild.id, { remove_on_drop: !config.remove_on_drop });
     else if (action === 'toggle-log') upsertTagConfig(guild.id, { log_adopt_drop: !config.log_adopt_drop });

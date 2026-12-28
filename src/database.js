@@ -117,6 +117,7 @@ db.exec(`
     enabled INTEGER NOT NULL DEFAULT 0,
     reward_role_id TEXT,
     log_channel_id TEXT,
+    announcement_channel_id TEXT,
     adoption_message TEXT,
     remove_on_drop INTEGER NOT NULL DEFAULT 1,
     log_adopt_drop INTEGER NOT NULL DEFAULT 1,
@@ -377,6 +378,10 @@ if (!voiceSessionColumns.has('last_seen_at')) {
   db.exec('UPDATE voice_sessions SET last_seen_at = started_at WHERE last_seen_at = 0');
 }
 
+const tagConfigColumns = new Set(db.prepare('PRAGMA table_info(guild_tag_config)').all().map((column) => column.name));
+if (!tagConfigColumns.has('announcement_channel_id')) {
+  db.exec('ALTER TABLE guild_tag_config ADD COLUMN announcement_channel_id TEXT');
+}
 const guardColumns = new Set(db.prepare('PRAGMA table_info(guard_config)').all().map((column) => column.name));
 if (!guardColumns.has('snapshot_json')) db.exec('ALTER TABLE guard_config ADD COLUMN snapshot_json TEXT');
 const tagMemberColumns = new Set(db.prepare('PRAGMA table_info(guild_tag_member)').all().map((c) => c.name));
@@ -397,12 +402,26 @@ export function getTagConfig(guildId) {
   return db.prepare('SELECT * FROM guild_tag_config WHERE guild_id = ?').get(guildId) ?? null;
 }
 
+// Announcement (public adoption/thank-you) vs log (adopt/drop) channels are
+// separate settings. Migration behavior: announcement_channel_id starts
+// NULL for existing guilds and falls back to log_channel_id, so nothing
+// moves until an admin picks a different announcement channel. Clearing the
+// announcement picker returns to that fallback; clear the adoption message
+// to stop announcements entirely.
+export function tagAnnouncementChannelId(config) {
+  return config?.announcement_channel_id ?? config?.log_channel_id ?? null;
+}
+export function tagLogChannelId(config) {
+  return config?.log_channel_id ?? null;
+}
+
 export function upsertTagConfig(guildId, patch) {
   const current = getTagConfig(guildId);
   const value = {
     enabled: 0,
     reward_role_id: null,
     log_channel_id: null,
+    announcement_channel_id: null,
     adoption_message: null,
     remove_on_drop: 1,
     log_adopt_drop: 1,
@@ -417,11 +436,11 @@ export function upsertTagConfig(guildId, patch) {
   };
   db.prepare(`
     INSERT INTO guild_tag_config (
-      guild_id, enabled, reward_role_id, log_channel_id, adoption_message,
+      guild_id, enabled, reward_role_id, log_channel_id, announcement_channel_id, adoption_message,
       remove_on_drop, log_adopt_drop, embed_color, observed_tag,
       observed_badge_hash, observed_badge_type, observed_primary, observed_secondary, updated_at
     ) VALUES (
-      @guildId, @enabled, @reward_role_id, @log_channel_id, @adoption_message,
+      @guildId, @enabled, @reward_role_id, @log_channel_id, @announcement_channel_id, @adoption_message,
       @remove_on_drop, @log_adopt_drop, @embed_color, @observed_tag,
       @observed_badge_hash, @observed_badge_type, @observed_primary, @observed_secondary, @updated_at
     )
@@ -429,6 +448,7 @@ export function upsertTagConfig(guildId, patch) {
       enabled=excluded.enabled,
       reward_role_id=excluded.reward_role_id,
       log_channel_id=excluded.log_channel_id,
+      announcement_channel_id=excluded.announcement_channel_id,
       adoption_message=excluded.adoption_message,
       remove_on_drop=excluded.remove_on_drop,
       log_adopt_drop=excluded.log_adopt_drop,
@@ -444,6 +464,7 @@ export function upsertTagConfig(guildId, patch) {
     enabled: value.enabled ? 1 : 0,
     reward_role_id: value.reward_role_id,
     log_channel_id: value.log_channel_id,
+    announcement_channel_id: value.announcement_channel_id ?? null,
     adoption_message: value.adoption_message,
     remove_on_drop: value.remove_on_drop ? 1 : 0,
     log_adopt_drop: value.log_adopt_drop ? 1 : 0,

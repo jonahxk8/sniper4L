@@ -232,7 +232,7 @@ function scrubSecrets(value) {
   return value;
 }
 
-const TAG_FIELDS = ['reward_role_id', 'log_channel_id', 'adoption_message', 'embed_color'];
+const TAG_FIELDS = ['reward_role_id', 'log_channel_id', 'announcement_channel_id', 'adoption_message', 'embed_color'];
 const REP_STRING_FIELDS = [
   'vanity_code', 'vanity_vc_role_id', 'vanity_vc_role_name', 'vanity_vc_role_color',
   'vanity_message', 'vanity_announcement_channel_id',
@@ -372,6 +372,7 @@ export function validateImport(obj) {
     checkStrings(obj.tag, ['adoption_message'], 'tag');
     checkId(obj.tag, 'reward_role_id', 'tag');
     checkId(obj.tag, 'log_channel_id', 'tag');
+    checkId(obj.tag, 'announcement_channel_id', 'tag');
     checkColor(obj.tag, 'embed_color', 'tag');
   }
   if (obj.rep !== undefined && obj.rep !== null) {
@@ -452,6 +453,10 @@ export function applyImport(guild, obj) {
     }
     if (obj.tag.log_channel_id !== undefined) {
       patch.log_channel_id = keepChannel(obj.tag.log_channel_id, 'tag log channel');
+    }
+    if (obj.tag.announcement_channel_id !== undefined) {
+      patch.announcement_channel_id = keepChannel(
+        obj.tag.announcement_channel_id, 'tag announcement channel');
     }
     upsertTagConfig(guild.id, patch);
     lines.push(`Server Tag settings applied (system ${patch.enabled ? 'on' : 'off'}).`);
