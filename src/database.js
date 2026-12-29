@@ -23,7 +23,12 @@ function persistDatabase() {
 
 function markDirty() {
   dirty = true;
-  if (persistTimer) clearTimeout(persistTimer);
+  // Fixed window from the first dirty write: resetting the timer on
+  // every write let continuous activity (voice heartbeats, messages)
+  // starve the flush indefinitely, so a redeploy could lose far more
+  // than the debounce window. Writes inside the window are included
+  // because the export happens when the timer fires.
+  if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     try {
@@ -306,6 +311,9 @@ db.exec(`
     PRIMARY KEY (guild_id, day_key, user_id, owner_id, kind)
   );
   CREATE INDEX IF NOT EXISTS idx_fg_daily_guild_day ON fg_daily(guild_id, day_key);
+  CREATE TABLE IF NOT EXISTS tracking_meta (
+    key TEXT PRIMARY KEY, value INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS tag_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id TEXT NOT NULL, user_id TEXT NOT NULL, event TEXT NOT NULL,
@@ -509,7 +517,20 @@ for (const [col, def] of Object.entries({
   fg_video_seconds: 'INTEGER NOT NULL DEFAULT 0',
   fg_streaming: 'INTEGER NOT NULL DEFAULT 0',
   fg_video: 'INTEGER NOT NULL DEFAULT 0',
+  fg_qualified_ms: 'INTEGER NOT NULL DEFAULT 0',
+  fg_stream_ms: 'INTEGER NOT NULL DEFAULT 0',
+  fg_video_ms: 'INTEGER NOT NULL DEFAULT 0',
+  fg_credited_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_stream_credited_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_video_credited_seconds: 'INTEGER NOT NULL DEFAULT 0',
+  fg_owner_id: 'TEXT',
 })) if (!voiceSessionColumns.has(col)) db.exec(`ALTER TABLE voice_sessions ADD COLUMN ${col} ${def}`);
+db.exec(`UPDATE voice_sessions SET fg_qualified_ms = fg_qualified_seconds * 1000
+  WHERE fg_qualified_ms = 0 AND fg_qualified_seconds > 0`);
+db.exec(`UPDATE voice_sessions SET fg_stream_ms = fg_stream_seconds * 1000
+  WHERE fg_stream_ms = 0 AND fg_stream_seconds > 0`);
+db.exec(`UPDATE voice_sessions SET fg_video_ms = fg_video_seconds * 1000
+  WHERE fg_video_ms = 0 AND fg_video_seconds > 0`);
 const personalColumns = new Set(db.prepare('PRAGMA table_info(personal_roles)').all().map((c) => c.name));
 if (!personalColumns.has('color2')) {
   db.exec('ALTER TABLE personal_roles ADD COLUMN color2 TEXT');
@@ -752,58 +773,120 @@ export function listExpiredRepRoleGrants(now = Date.now()) {
     .all(now);
 }
 
-export function startVoiceSession(guildId, userId, channelId, startedAt = Date.now()) {
+export function startVoiceSession(guildId, userId, channelId, startedAt = Date.now(),
+  ownerId = null) {
   db.prepare(`
-    INSERT INTO voice_sessions (guild_id, user_id, channel_id, started_at, last_seen_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO voice_sessions (guild_id, user_id, channel_id, started_at, last_seen_at, fg_owner_id)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(guild_id, user_id) DO NOTHING
-  `).run(guildId, userId, channelId, startedAt, startedAt);
+  `).run(guildId, userId, channelId, startedAt, startedAt, ownerId);
 }
 
 export function heartbeatVoiceSession(guildId, userId, seenAt = Date.now()) {
   db.prepare('UPDATE voice_sessions SET last_seen_at = ? WHERE guild_id = ? AND user_id = ?')
     .run(seenAt, guildId, userId);
 }
+
+export function getVoiceSession(guildId, userId) {
+  return db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?')
+    .get(guildId, userId) ?? null;
+}
+
+export function setVoiceSessionOwner(guildId, userId, ownerId) {
+  db.prepare('UPDATE voice_sessions SET fg_owner_id = ? WHERE guild_id = ? AND user_id = ?')
+    .run(ownerId, guildId, userId);
+}
+
+// Mark FG seconds as checkpoint-credited so a later flush/close only
+// credits the delta. Credited counters are cumulative for the session.
+export function markVoiceCredited(guildId, userId, { voice = null, stream = null, video = null } = {}) {
+  const session = getVoiceSession(guildId, userId);
+  if (!session) return null;
+  db.prepare(`UPDATE voice_sessions SET fg_credited_seconds = ?,
+    fg_stream_credited_seconds = ?, fg_video_credited_seconds = ?
+    WHERE guild_id = ? AND user_id = ?`)
+    .run(voice ?? session.fg_credited_seconds ?? 0,
+      stream ?? session.fg_stream_credited_seconds ?? 0,
+      video ?? session.fg_video_credited_seconds ?? 0, guildId, userId);
+  return getVoiceSession(guildId, userId);
+}
+
+// Accumulate qualified/stream/video time at millisecond precision.
+// The previous floor-to-seconds on every update discarded the
+// sub-second remainder each time, so frequent voice events (busy VC)
+// could make qualified time never accumulate; and a 150s cap silently
+// dropped time across restarts/gaps while the Top 10 interval counted
+// it in full. No cap now: callers reconcile against actual voice
+// states, and a session still present after a restart is continuous
+// for both systems.
 export function updateVoiceQualification(guildId, userId, qualified, at = Date.now(),
   { streaming = false, video = false } = {}) {
-  const session = db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?').get(guildId, userId);
+  const session = getVoiceSession(guildId, userId);
   if (!session) return null;
-  const elapsed = session.fg_checked_at
-    ? Math.max(0, Math.min(150, Math.floor((at - session.fg_checked_at) / 1000))) : 0;
-  const seconds = (session.fg_qualified_seconds ?? 0) + (session.fg_qualified ? elapsed : 0);
-  const streamSeconds = (session.fg_stream_seconds ?? 0) + (session.fg_streaming ? elapsed : 0);
-  const videoSeconds = (session.fg_video_seconds ?? 0) + (session.fg_video ? elapsed : 0);
+  const elapsedMs = session.fg_checked_at ? Math.max(0, at - session.fg_checked_at) : 0;
+  const qualifiedMs = (session.fg_qualified_ms ?? (session.fg_qualified_seconds ?? 0) * 1000)
+    + (session.fg_qualified ? elapsedMs : 0);
+  const streamMs = (session.fg_stream_ms ?? (session.fg_stream_seconds ?? 0) * 1000)
+    + (session.fg_streaming ? elapsedMs : 0);
+  const videoMs = (session.fg_video_ms ?? (session.fg_video_seconds ?? 0) * 1000)
+    + (session.fg_video ? elapsedMs : 0);
+  const seconds = Math.floor(qualifiedMs / 1000);
+  const streamSeconds = Math.floor(streamMs / 1000);
+  const videoSeconds = Math.floor(videoMs / 1000);
   db.prepare(`UPDATE voice_sessions SET fg_qualified_seconds = ?, fg_qualified = ?,
     fg_stream_seconds = ?, fg_video_seconds = ?, fg_streaming = ?, fg_video = ?,
-    fg_checked_at = ?, last_seen_at = ? WHERE guild_id = ? AND user_id = ?`)
+    fg_qualified_ms = ?, fg_stream_ms = ?, fg_video_ms = ?,
+    fg_checked_at = ?, last_seen_at = MAX(last_seen_at, ?)
+    WHERE guild_id = ? AND user_id = ?`)
     .run(seconds, qualified ? 1 : 0, streamSeconds, videoSeconds,
-      streaming ? 1 : 0, video ? 1 : 0, at, at, guildId, userId);
+      streaming ? 1 : 0, video ? 1 : 0, qualifiedMs, streamMs, videoMs,
+      at, at, guildId, userId);
   return {
     ...session, fg_qualified_seconds: seconds, fg_qualified: qualified ? 1 : 0,
     fg_stream_seconds: streamSeconds, fg_video_seconds: videoSeconds,
+    fg_qualified_ms: qualifiedMs, fg_stream_ms: streamMs, fg_video_ms: videoMs,
     fg_streaming: streaming ? 1 : 0, fg_video: video ? 1 : 0, fg_checked_at: at,
+    last_seen_at: Math.max(session.last_seen_at ?? 0, at),
   };
 }
 
 export function closeVoiceSession(guildId, userId, endedAt = Date.now()) {
-  const session = db.prepare('SELECT * FROM voice_sessions WHERE guild_id = ? AND user_id = ?').get(guildId, userId);
+  const session = getVoiceSession(guildId, userId);
   if (!session) return null;
-  if (session.fg_checked_at) {
-    const elapsed = Math.max(0, Math.min(150, Math.floor((endedAt - session.fg_checked_at) / 1000)));
-    if (session.fg_qualified) session.fg_qualified_seconds = (session.fg_qualified_seconds ?? 0) + elapsed;
-    if (session.fg_streaming) session.fg_stream_seconds = (session.fg_stream_seconds ?? 0) + elapsed;
-    if (session.fg_video) session.fg_video_seconds = (session.fg_video_seconds ?? 0) + elapsed;
+  const end = Math.max(session.started_at, endedAt);
+  if (session.fg_checked_at && end > session.fg_checked_at) {
+    const elapsedMs = end - session.fg_checked_at;
+    if (session.fg_qualified) {
+      session.fg_qualified_ms = (session.fg_qualified_ms
+        ?? (session.fg_qualified_seconds ?? 0) * 1000) + elapsedMs;
+      session.fg_qualified_seconds = Math.floor(session.fg_qualified_ms / 1000);
+    }
+    if (session.fg_streaming) {
+      session.fg_stream_ms = (session.fg_stream_ms
+        ?? (session.fg_stream_seconds ?? 0) * 1000) + elapsedMs;
+      session.fg_stream_seconds = Math.floor(session.fg_stream_ms / 1000);
+    }
+    if (session.fg_video) {
+      session.fg_video_ms = (session.fg_video_ms
+        ?? (session.fg_video_seconds ?? 0) * 1000) + elapsedMs;
+      session.fg_video_seconds = Math.floor(session.fg_video_ms / 1000);
+    }
   }
   db.transaction(() => {
     db.prepare('DELETE FROM voice_sessions WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
-    if (endedAt > session.started_at) {
+    if (end > session.started_at) {
       db.prepare(`
         INSERT INTO voice_intervals (guild_id, user_id, channel_id, started_at, ended_at)
         VALUES (?, ?, ?, ?, ?)
-      `).run(guildId, userId, session.channel_id, session.started_at, endedAt);
+      `).run(guildId, userId, session.channel_id, session.started_at, end);
     }
   });
   return session;
+}
+
+export function pruneVoiceIntervals(olderThanMs, now = Date.now()) {
+  return db.prepare('DELETE FROM voice_intervals WHERE ended_at < ?')
+    .run(now - olderThanMs).changes;
 }
 
 export function listVoiceIntervals(guildId, start, end) {
@@ -915,8 +998,8 @@ export function getVoiceAward(guildId, periodType) {
 
 export function updateVoiceAward(guildId, periodType, periodKey, awards) {
   db.transaction(() => {
-    db.prepare('DELETE FROM voice_awards WHERE guild_id = ? AND period_type = ?')
-      .run(guildId, periodType);
+    db.prepare('DELETE FROM voice_awards WHERE guild_id = ? AND period_type = ? AND period_key = ?')
+      .run(guildId, periodType, periodKey);
     const insert = db.prepare(`
       INSERT INTO voice_awards (guild_id, period_type, period_key, user_id, seconds)
       VALUES (?, ?, ?, ?, ?)
@@ -1093,10 +1176,33 @@ export function listFgDaily(guildId, fromDayKey, toDayKey = '9999-12-31') {
   return db.prepare(`SELECT day_key, user_id, owner_id, kind, amount FROM fg_daily
     WHERE guild_id = ? AND day_key >= ? AND day_key <= ?`).all(guildId, fromDayKey, toDayKey);
 }
+// Raw events are pruned after retention while daily aggregates are
+// permanent, so repair/drift must only rebuild the range raw events
+// still cover. Rebuilding everything deleted permanent aggregates
+// older than retention; drift compared pruned events against full
+// aggregates and reported false drift forever after the first prune.
+function fgRebuildFromDay(guildId, dayKeyFor) {
+  const watermark = db.prepare(
+    "SELECT value FROM tracking_meta WHERE key = 'fg_pruned_before'").get()?.value ?? null;
+  if (watermark) {
+    // Events on/before the watermark day may be partially pruned;
+    // that day's aggregate is preserved as-is.
+    const [y, m, d] = dayKeyFor(watermark).split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+  }
+  const earliest = db.prepare(
+    'SELECT MIN(at) AS at FROM fg_activity WHERE guild_id = ?').get(guildId)?.at ?? null;
+  return earliest == null ? null : dayKeyFor(earliest);
+}
+
 export function rebuildFgDaily(guildId, dayKeyFor) {
-  const rows = db.prepare('SELECT * FROM fg_activity WHERE guild_id = ? ORDER BY at').all(guildId);
+  const fromDay = fgRebuildFromDay(guildId, dayKeyFor);
+  if (!fromDay) return 0; // nothing raw left to rebuild from; keep aggregates
+  const rows = db.prepare('SELECT * FROM fg_activity WHERE guild_id = ? ORDER BY at')
+    .all(guildId)
+    .filter((row) => dayKeyFor(row.at) >= fromDay);
   db.transaction(() => {
-    db.prepare('DELETE FROM fg_daily WHERE guild_id = ?').run(guildId);
+    db.prepare('DELETE FROM fg_daily WHERE guild_id = ? AND day_key >= ?').run(guildId, fromDay);
     const insert = db.prepare(`INSERT INTO fg_daily (guild_id, day_key, user_id, owner_id, kind, amount)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(guild_id, day_key, user_id, owner_id, kind)
@@ -1107,22 +1213,44 @@ export function rebuildFgDaily(guildId, dayKeyFor) {
   });
   return rows.length;
 }
-export function fgAggregateDrift(guildId) {
-  const events = db.prepare(`SELECT kind, COALESCE(SUM(amount),0) AS total FROM fg_activity
-    WHERE guild_id = ? GROUP BY kind`).all(guildId);
-  const daily = db.prepare(`SELECT kind, COALESCE(SUM(amount),0) AS total FROM fg_daily
-    WHERE guild_id = ? GROUP BY kind`).all(guildId);
-  const byKind = (rows) => Object.fromEntries(rows.map((r) => [r.kind, r.total]));
-  const a = byKind(events); const b = byKind(daily);
-  const kinds = [...new Set([...Object.keys(a), ...Object.keys(b)])];
-  return kinds.filter((kind) => (a[kind] ?? 0) !== (b[kind] ?? 0))
-    .map((kind) => ({ kind, events: a[kind] ?? 0, daily: b[kind] ?? 0 }));
+
+export function fgAggregateDrift(guildId, dayKeyFor = (at) => new Date(at).toISOString().slice(0, 10)) {
+  const fromDay = fgRebuildFromDay(guildId, dayKeyFor);
+  if (!fromDay) return [];
+  const bucket = (dayKey, userId, ownerId, kind) => `${dayKey}|${userId}|${ownerId}|${kind}`;
+  const events = new Map();
+  for (const row of db.prepare('SELECT * FROM fg_activity WHERE guild_id = ?').all(guildId)) {
+    const dayKey = dayKeyFor(row.at);
+    if (dayKey < fromDay) continue;
+    const key = bucket(dayKey, row.user_id, row.owner_id, row.kind);
+    events.set(key, (events.get(key) ?? 0) + row.amount);
+  }
+  const daily = new Map();
+  for (const row of db.prepare(
+    'SELECT * FROM fg_daily WHERE guild_id = ? AND day_key >= ?').all(guildId, fromDay)) {
+    daily.set(bucket(row.day_key, row.user_id, row.owner_id, row.kind), row.amount);
+  }
+  const drift = [];
+  for (const key of new Set([...events.keys(), ...daily.keys()])) {
+    const eventTotal = events.get(key) ?? 0;
+    const dailyTotal = daily.get(key) ?? 0;
+    if (eventTotal === dailyTotal) continue;
+    const [dayKey, userId, ownerId, kind] = key.split('|');
+    drift.push({ kind, dayKey, userId, ownerId, events: eventTotal, daily: dailyTotal });
+  }
+  return drift;
 }
+
 export function pruneFgActivity(olderThanMs, now = Date.now()) {
   // Raw events compact after retention; daily aggregates are permanent.
   // Dedupe keys live on raw rows, so retention bounds dedupe memory.
-  return db.prepare('DELETE FROM fg_activity WHERE at < ?').run(now - olderThanMs).changes;
+  const cutoff = now - olderThanMs;
+  const changes = db.prepare('DELETE FROM fg_activity WHERE at < ?').run(cutoff).changes;
+  db.prepare(`INSERT INTO tracking_meta (key, value) VALUES ('fg_pruned_before', ?)
+    ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)`).run(cutoff);
+  return changes;
 }
+
 export function insertTagEvent({ guildId, userId, event, at = Date.now(), dedupeKey = null, details = null }) {
   const info = db.prepare(`INSERT INTO tag_events (guild_id, user_id, event, at, dedupe_key, details_json)
     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING`)

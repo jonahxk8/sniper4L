@@ -1,9 +1,9 @@
-import { getRepConfig, getVoiceAward, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, startVoiceSession, heartbeatVoiceSession, closeVoiceSession, updateVoiceQualification, updateVoiceAward, deleteRepRoleGrant } from './database.js';
+import { getRepConfig, getVoiceAward, getVoiceSession, isRepRoleSuspended, listActiveVoiceSessions, listRepRoleGrants, listVoiceAwards, listVoiceIntervals, markVoiceCredited, setVoiceSessionOwner, startVoiceSession, closeVoiceSession, updateVoiceQualification, updateVoiceAward, deleteRepRoleGrant } from './database.js';
 import { grantTop10Role, revokeTop10Role, expireRepRoleGrants } from './repRewards.js';
 import { expirePersonalRoles } from './personalRoles.js';
 import { bleedPayload, personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
-import { creditFgVoice } from './fgActivity.js';
+import { creditFgVoice, creditOwnerFor } from './fgActivity.js';
 
 const PACIFIC = 'America/Los_Angeles';
 const WEEKDAY_NUMBER = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
@@ -80,83 +80,230 @@ export function getCompletedVoicePeriod(type, now = new Date()) {
   throw new TypeError(`Unsupported voice award period: ${type}`);
 }
 
-export function scoreVoiceIntervals(intervals, start, end) {
-  const scores = new Map();
-  for (const interval of intervals) {
-    const intervalStart = Number(interval.started_at);
-    const intervalEnd = interval.ended_at == null ? Date.now() : Number(interval.ended_at);
-    const seconds = Math.max(0, Math.floor((Math.min(end, intervalEnd) - Math.max(start, intervalStart)) / 1000));
-    if (seconds > 0) scores.set(interval.user_id, (scores.get(interval.user_id) ?? 0) + seconds);
+// Every completed period after lastKey, oldest first, capped. A bot
+// down across midnight(s) used to skip periods entirely: only the
+// most recent completed period was ever processed. First enable
+// (lastKey null) processes only the latest period, never all history.
+export function completedVoicePeriods(type, now = new Date(), lastKey = null) {
+  const latest = getCompletedVoicePeriod(type, now);
+  if (!lastKey) return [latest];
+  if (lastKey >= latest.key) return [];
+  const cap = type === 'weekly' ? 12 : 31;
+  const periods = [latest];
+  while (periods.length < cap) {
+    const previous = getCompletedVoicePeriod(type, new Date(periods[0].start));
+    if (previous.key <= lastKey) break;
+    periods.unshift(previous);
   }
-  return [...scores.entries()]
-    .map(([userId, seconds]) => ({ userId, seconds }))
+  return periods;
+}
+
+export function scoreVoiceIntervals(intervals, start, end) {
+  // Union per user: overlapping intervals (restart overlap, restored
+  // backup, duplicate close) must not double-count voice time.
+  const byUser = new Map();
+  for (const interval of intervals) {
+    const intervalStart = Math.max(start, Number(interval.started_at));
+    const rawEnd = interval.ended_at == null ? Date.now() : Number(interval.ended_at);
+    const intervalEnd = Math.min(end, rawEnd);
+    if (intervalEnd <= intervalStart) continue;
+    const list = byUser.get(interval.user_id) ?? [];
+    list.push([intervalStart, intervalEnd]);
+    byUser.set(interval.user_id, list);
+  }
+  const scores = [];
+  for (const [userId, spans] of byUser) {
+    spans.sort((a, b) => a[0] - b[0]);
+    let seconds = 0;
+    let [curStart, curEnd] = spans[0];
+    for (const [spanStart, spanEnd] of spans.slice(1)) {
+      if (spanStart <= curEnd) curEnd = Math.max(curEnd, spanEnd);
+      else { seconds += Math.floor((curEnd - curStart) / 1000); [curStart, curEnd] = [spanStart, spanEnd]; }
+    }
+    seconds += Math.floor((curEnd - curStart) / 1000);
+    if (seconds > 0) scores.push({ userId, seconds });
+  }
+  return scores
     .sort((a, b) => b.seconds - a.seconds || a.userId.localeCompare(b.userId))
     .slice(0, 10);
 }
 
-function closeAndCredit(guild, userId, endedAt) {
-  const session = closeVoiceSession(guild.id, userId, endedAt);
-  if (session && (session.fg_qualified_seconds > 0
-    || session.fg_stream_seconds > 0 || session.fg_video_seconds > 0)) {
-    creditFgVoice(guild, userId, session.fg_qualified_seconds ?? 0, endedAt, {
-      streamSeconds: session.fg_stream_seconds ?? 0,
-      videoSeconds: session.fg_video_seconds ?? 0,
+const FG_CHECKPOINT_SECONDS = 300;
+
+// Flush the un-credited FG delta for a session to the crew stored on
+// it. Checkpointing during the session (instead of crediting the
+// whole total to whoever holds a role at disconnect) keeps long
+// sessions, midnight splits, owner changes, and role loss accurate,
+// and bounds restart loss to the un-flushed remainder, which the
+// durable session counters recover on close.
+function flushFgCheckpoint(guild, session, endedAt, { force = false } = {}) {
+  if (!session) return false;
+  const voiceDelta = Math.max(0,
+    (session.fg_qualified_seconds ?? 0) - (session.fg_credited_seconds ?? 0));
+  const streamDelta = Math.max(0,
+    (session.fg_stream_seconds ?? 0) - (session.fg_stream_credited_seconds ?? 0));
+  const videoDelta = Math.max(0,
+    (session.fg_video_seconds ?? 0) - (session.fg_video_credited_seconds ?? 0));
+  if (!voiceDelta && !streamDelta && !videoDelta) return false;
+  if (!force && voiceDelta < FG_CHECKPOINT_SECONDS
+    && streamDelta < FG_CHECKPOINT_SECONDS && videoDelta < FG_CHECKPOINT_SECONDS) {
+    return false;
+  }
+  const member = guild.members.cache.get(session.user_id);
+  const ownerId = session.fg_owner_id
+    ?? (member ? creditOwnerFor(guild, member) : null);
+  if (!ownerId) return false;
+  const segmentKey = `seg:${guild.id}:${session.user_id}:${session.started_at}`
+    + `:${session.fg_credited_seconds ?? 0}-${session.fg_qualified_seconds ?? 0}`
+    + `:${session.fg_stream_credited_seconds ?? 0}-${session.fg_stream_seconds ?? 0}`
+    + `:${session.fg_video_credited_seconds ?? 0}-${session.fg_video_seconds ?? 0}`;
+  const credited = creditFgVoice(guild, session.user_id, voiceDelta, endedAt, {
+    streamSeconds: streamDelta, videoSeconds: videoDelta, ownerId, segmentKey,
+  });
+  if (credited) {
+    markVoiceCredited(guild.id, session.user_id, {
+      voice: session.fg_qualified_seconds ?? 0,
+      stream: session.fg_stream_seconds ?? 0,
+      video: session.fg_video_seconds ?? 0,
     });
   }
+  return credited;
+}
+
+function closeAndCredit(guild, userId, endedAt) {
+  const session = closeVoiceSession(guild.id, userId, endedAt);
+  if (session) flushFgCheckpoint(guild, session, endedAt, { force: true });
   return session;
+}
+
+export function closeVoiceSessionForMember(guild, userId, endedAt = Date.now()) {
+  return closeAndCredit(guild, userId, endedAt);
 }
 
 // FG voice counts everything human (per Jiah): AFK channel, muted,
 // deafened, and solo time all count. Only bots are excluded.
 export function isFgQualifiedVoiceState(state, guild) {
   if (!state.channelId) return false;
-  if (!state.member || state.member.user.bot) return false;
-  return true;
+  // Member may be uncached (large guild/boot): unknown is not a bot.
+  if (state.member?.user?.bot) return false;
+  return Boolean(state.id ?? state.member?.id);
 }
 
 function isCountedVoiceState(state) {
   // AFK channel time counts too (per Jiah) — Top 10 VC included.
-  return Boolean(state.channelId && state.member && !state.member.user.bot);
+  // An uncached member object must not close/skip a real session;
+  // only a known bot is excluded.
+  return Boolean(state.channelId && (state.id ?? state.member?.id)
+    && !state.member?.user?.bot);
+}
+
+export function closeGuildVoiceSessions(guild) {
+  for (const session of listActiveVoiceSessions(guild.id)) {
+    closeAndCredit(guild, session.user_id,
+      Math.max(session.started_at, session.last_seen_at));
+  }
+}
+
+// Bring one active member's session up to date: accumulate, track the
+// crew held while earning, checkpoint-flush. Owner transitions flush
+// pending time to the old crew first; gaining a role mid-session
+// baselines the counters so pre-role time is not credited; losing
+// the role flushes what was earned and stops further credit.
+function touchVoiceSession(guild, state, now) {
+  const userId = state.id ?? state.member.id;
+  let session = getVoiceSession(guild.id, userId);
+  if (session && session.channel_id !== state.channelId) {
+    closeAndCredit(guild, userId, Math.max(session.started_at, session.last_seen_at));
+    session = null;
+  }
+  if (!session) {
+    startVoiceSession(guild.id, userId, state.channelId, now);
+    session = getVoiceSession(guild.id, userId);
+  }
+  session = updateVoiceQualification(
+    guild.id, userId, isFgQualifiedVoiceState(state, guild), now, {
+      streaming: Boolean(state.streaming), video: Boolean(state.selfVideo),
+    }) ?? session;
+  const memberKnown = Boolean(state.member);
+  const currentOwner = memberKnown ? creditOwnerFor(guild, state.member) : null;
+  const storedOwner = session.fg_owner_id ?? null;
+  if (memberKnown && storedOwner && storedOwner !== currentOwner) {
+    flushFgCheckpoint(guild, session, now, { force: true });
+    session = getVoiceSession(guild.id, userId) ?? session;
+    setVoiceSessionOwner(guild.id, userId, currentOwner);
+    session = { ...session, fg_owner_id: currentOwner };
+    if (currentOwner) {
+      // Baseline: time before holding the new crew's role is not theirs.
+      markVoiceCredited(guild.id, userId, {
+        voice: session.fg_qualified_seconds ?? 0,
+        stream: session.fg_stream_seconds ?? 0,
+        video: session.fg_video_seconds ?? 0,
+      });
+      session = getVoiceSession(guild.id, userId) ?? session;
+    }
+  } else if (memberKnown && !storedOwner && currentOwner) {
+    // Acquiring a crew mid-session: pending delta is at most one
+    // heartbeat of pre-role time (no-owner touches baseline below),
+    // except a legacy/restarted session whose owner was never
+    // stored — that pending time credits the current holder.
+    setVoiceSessionOwner(guild.id, userId, currentOwner);
+    session = { ...session, fg_owner_id: currentOwner };
+  } else if (memberKnown && !storedOwner && !currentOwner) {
+    // No crew: baseline the counters so time earned without an FG
+    // role is never credited retroactively if they gain one later.
+    markVoiceCredited(guild.id, userId, {
+      voice: session.fg_qualified_seconds ?? 0,
+      stream: session.fg_stream_seconds ?? 0,
+      video: session.fg_video_seconds ?? 0,
+    });
+    session = getVoiceSession(guild.id, userId) ?? session;
+  }
+  if (session.fg_owner_id) flushFgCheckpoint(guild, session, now);
+  return session;
 }
 
 export async function syncVoiceSessions(guild, now = Date.now()) {
+  // An unavailable guild (outage/shard disconnect) has an empty or
+  // partial voice-state cache; reconciling against it would close
+  // every session and lose the gap. Wait for the next heartbeat.
+  if (guild.available === false) return;
   const currentlyActive = new Map();
   for (const state of guild.voiceStates.cache.values()) {
     if (!isCountedVoiceState(state)) continue;
     currentlyActive.set(state.id, state);
   }
-
-  const savedSessions = listActiveVoiceSessions(guild.id);
-  const savedUsers = new Set(savedSessions.map((session) => session.user_id));
-  for (const session of savedSessions) {
+  for (const session of listActiveVoiceSessions(guild.id)) {
     if (!currentlyActive.has(session.user_id)) {
-      closeAndCredit(guild, session.user_id, Math.max(session.started_at, session.last_seen_at));
+      // Left while the bot was down / event missed: close at the last
+      // heartbeat, never inventing phantom time.
+      closeAndCredit(guild, session.user_id,
+        Math.max(session.started_at, session.last_seen_at));
     }
   }
-  for (const [userId, state] of currentlyActive) {
-    if (!savedUsers.has(userId)) startVoiceSession(guild.id, userId, state.channelId, now);
-    heartbeatVoiceSession(guild.id, userId, now);
-    updateVoiceQualification(guild.id, userId, isFgQualifiedVoiceState(state, guild), now, {
-      streaming: Boolean(state.streaming), video: Boolean(state.selfVideo),
-    });
+  for (const state of currentlyActive.values()) {
+    touchVoiceSession(guild, state, now);
   }
 }
 
-export function handleVoiceStateUpdate(oldState, newState) {
+export function handleVoiceStateUpdate(oldState, newState, now = Date.now()) {
   const member = newState.member ?? oldState.member;
-  if (!member || member.user.bot) return;
+  const memberId = newState.id ?? oldState.id ?? member?.id;
+  if (!memberId || member?.user?.bot) return;
   const guild = newState.guild;
   const oldActive = isCountedVoiceState(oldState);
   const newActive = isCountedVoiceState(newState);
   const moved = oldState.channelId !== newState.channelId;
-  if (oldActive && (!newActive || moved)) closeAndCredit(guild, member.id, Date.now());
-  if (newActive && (!oldActive || moved)) startVoiceSession(guild.id, member.id, newState.channelId, Date.now());
-  // Mute/deafen/join/leave changes qualification for everyone in the
-  // affected channels — resync now instead of waiting for the heartbeat.
-  syncVoiceSessions(guild).catch(() => {});
+  if (oldActive && (!newActive || moved)) closeAndCredit(guild, memberId, now);
+  // Only the affected member is updated. Re-syncing everyone on every
+  // voice event was O(members) DB writes per mute toggle and, with
+  // the old truncation, actively destroyed qualified time. The 60s
+  // heartbeat reconciles everyone else.
+  if (newActive) {
+    touchVoiceSession(guild, { ...newState, id: memberId }, now);
+  }
 }
 
-async function syncTop10Role(guild) {
+async function syncTop10Role(guild, now = new Date()) {
   const config = getRepConfig(guild.id);
   if (!config) return;
   const enabledPeriods = [
@@ -165,7 +312,7 @@ async function syncTop10Role(guild) {
   ];
   const winners = new Set();
   for (const periodType of enabledPeriods) {
-    const periodKey = getCompletedVoicePeriod(periodType).key;
+    const periodKey = getCompletedVoicePeriod(periodType, now).key;
     for (const award of listVoiceAwards(guild.id)) {
       if (award.period_type === periodType
         && award.period_key === periodKey
@@ -205,21 +352,21 @@ async function syncTop10Role(guild) {
   }
 }
 
-async function processPeriod(guild, type, enabled) {
+async function processPeriod(guild, type, enabled, now = new Date()) {
   if (!enabled) return;
-  const period = getCompletedVoicePeriod(type);
-  if (getVoiceAward(guild.id, type) === period.key) return;
-  const intervals = listVoiceIntervals(guild.id, period.start, period.end);
-  const awards = scoreVoiceIntervals(intervals, period.start, period.end);
-  updateVoiceAward(guild.id, type, period.key, awards);
+  for (const period of completedVoicePeriods(type, now, getVoiceAward(guild.id, type))) {
+    const intervals = listVoiceIntervals(guild.id, period.start, period.end);
+    const awards = scoreVoiceIntervals(intervals, period.start, period.end);
+    updateVoiceAward(guild.id, type, period.key, awards);
+  }
 }
 
-export async function refreshVoiceAwards(guild) {
+export async function refreshVoiceAwards(guild, now = new Date()) {
   const config = getRepConfig(guild.id);
   if (!config) return;
-  await processPeriod(guild, 'daily', Boolean(config.top10_daily_enabled));
-  await processPeriod(guild, 'weekly', Boolean(config.top10_weekly_enabled));
-  await syncTop10Role(guild);
+  await processPeriod(guild, 'daily', Boolean(config.top10_daily_enabled), now);
+  await processPeriod(guild, 'weekly', Boolean(config.top10_weekly_enabled), now);
+  await syncTop10Role(guild, now);
 }
 
 function msToNextPacificMidnight(now = new Date()) {

@@ -5,15 +5,17 @@ import {
 import {
   fgAggregateDrift, getFgActivityByDedupe, getFgMain, getGuildSetting,
   insertFgActivityAggregated, listActiveVoiceSessions, listFgDaily,
-  listPersonalRoles, pruneFgActivity, rebuildFgDaily, setGuildSetting,
+  listPersonalRoles, pruneFgActivity, pruneVoiceIntervals, rebuildFgDaily,
+  setGuildSetting,
 } from './database.js';
 import { LEADERBOARD_DIVIDER, bleedEmbed, personLabel } from './bleed.js';
 import { logEvent } from './logs.js';
 
 // FG activity suite ported from jonahxk8/guard, improved:
-// - voice reuses sniper4L's existing voice-session tracker (qualified
-//   seconds accumulate on the session: unmuted, undeafened, not AFK, at
-//   least one other human present) instead of a second tracker;
+// - voice reuses sniper4L's existing voice-session tracker instead of
+//   a second tracker; everything human counts (AFK/muted/deafened/solo
+//   included, per Jiah), checkpoint-credited to the crew held while
+//   earning it so long sessions and role changes stay accurate;
 // - message counting counts everything human (spam included, per
 //   Jiah): only bots and duplicate gateway events are excluded;
 //   counts only, content never stored. Optional cooldown/length/
@@ -293,16 +295,21 @@ export function handleFgMessageDelete(message, now = Date.now()) {
   });
 }
 
-// Voice credit from the existing session tracker: qualifiedSeconds were
-// accumulated while unmuted/undeafened/not-AFK/with another human.
+// Voice credit from the session tracker, checkpointed during the
+// session and flushed at close. ownerId is the crew held while the
+// time was earned (stored on the session), so credit survives the
+// member losing the role or leaving before disconnect. segmentKey
+// identifies the cumulative credited range, making a retry after a
+// crash between credit and counter-update a no-op instead of a
+// double credit.
 export function creditFgVoice(guild, userId, qualifiedSeconds, endedAt = Date.now(),
-  { streamSeconds = 0, videoSeconds = 0 } = {}) {
+  { streamSeconds = 0, videoSeconds = 0, ownerId: explicitOwnerId = null, segmentKey = null } = {}) {
   const seconds = Math.floor(Number(qualifiedSeconds) || 0);
   if (!guild) return false;
   if (!fgSettings(guild.id).leaderboardEnabled) return false;
   const member = guild.members.cache.get(userId);
-  if (!member || member.user?.bot) return false;
-  const ownerId = creditOwnerFor(guild, member);
+  if (!explicitOwnerId && (!member || member.user?.bot)) return false;
+  const ownerId = explicitOwnerId ?? creditOwnerFor(guild, member);
   if (!ownerId) return false;
   const { row, name } = crewRole(guild, ownerId);
   let credited = false;
@@ -316,11 +323,15 @@ export function creditFgVoice(guild, userId, qualifiedSeconds, endedAt = Date.no
       const dayStart = zonedMidnight(localParts(new Date(cursorEnd), timezone), timezone);
       const segment = Math.min(remaining, Math.max(0, Math.floor((cursorEnd - dayStart) / 1000)) || remaining);
       const at = cursorEnd - 1;
-      credited = recordActivity(guild.id, {
+      const dedupeKey = segmentKey
+        ? `${kind}:${segmentKey}:${dayKeyFor(at, timezone)}`
+        : `${kind}:${guild.id}:${userId}:${endedAt}:${total}:${dayKeyFor(at, timezone)}`;
+      const inserted = recordActivity(guild.id, {
         userId, ownerId, roleId: row?.role_id ?? null, roleName: name,
-        kind, amount: segment, at,
-        dedupeKey: `${kind}:${guild.id}:${userId}:${endedAt}:${total}:${dayKeyFor(at, timezone)}`,
-      }) || credited;
+        kind, amount: segment, at, dedupeKey,
+      });
+      // Already-present segment (crash retry) counts as credited.
+      credited = inserted || Boolean(getFgActivityByDedupe(dedupeKey)) || credited;
       remaining -= segment;
       cursorEnd = dayStart;
       if (segment <= 0) break;
@@ -359,32 +370,37 @@ export function scoreActivity(rows) {
 }
 
 function openVoiceRows(guild, start, end, now = Date.now()) {
-  // Provisional credit for still-open qualified sessions so long calls
-  // show on the board before disconnect (never double-counted: the
-  // stored credit lands at close with the full qualified total, and
-  // this provisional row only exists while the session is open).
+  // Provisional credit for the un-checkpointed remainder of open
+  // sessions, clamped to the window overlap so a session started
+  // before the window cannot leak pre-window time into e.g. the 1d
+  // page. Checkpointed seconds already sit in daily aggregates.
   const rows = [];
   for (const session of listActiveVoiceSessions(guild.id)) {
-    let seconds = session.fg_qualified_seconds ?? 0;
+    let seconds = Math.max(0,
+      (session.fg_qualified_seconds ?? 0) - (session.fg_credited_seconds ?? 0));
     if (session.fg_qualified && session.fg_checked_at) {
       seconds += Math.max(0, Math.floor((now - session.fg_checked_at) / 1000));
     }
+    const overlapSeconds = Math.max(0, Math.floor(
+      (Math.min(now, end) - Math.max(session.started_at, start)) / 1000));
+    seconds = Math.min(seconds, overlapSeconds);
     if (seconds <= 0) continue;
     const member = guild.members.cache.get(session.user_id);
-    if (!member) continue;
-    const ownerId = creditOwnerFor(guild, member);
+    const ownerId = session.fg_owner_id
+      ?? (member ? creditOwnerFor(guild, member) : null);
     if (!ownerId) continue;
     const { row, name } = crewRole(guild, ownerId);
     rows.push({
       user_id: session.user_id, owner_id: ownerId, role_id: row?.role_id ?? null,
-      role_name: name, kind: 'voice', amount: seconds, at: now,
+      role_name: name, kind: 'voice', amount: seconds,
+      at: Math.min(now, end - 1),
     });
   }
   return rows.filter((r) => r.at >= start && r.at < end);
 }
 
-function dailyRows(guild, fromDayKey) {
-  return listFgDaily(guild.id, fromDayKey).map((row) => {
+function dailyRows(guild, fromDayKey, toDayKey) {
+  return listFgDaily(guild.id, fromDayKey, toDayKey).map((row) => {
     const { row: crew, name } = crewRole(guild, row.owner_id);
     return { ...row, role_id: crew?.role_id ?? null, role_name: name };
   });
@@ -395,7 +411,8 @@ export function leaderboard(guild, page = 7, now = Date.now()) {
   const days = parsePageDays(page, 7);
   const window = pageWindow(days, now, settings.timezone);
   const rows = [
-    ...dailyRows(guild, dayKeyFor(window.start, settings.timezone)),
+    ...dailyRows(guild, dayKeyFor(window.start, settings.timezone),
+      dayKeyFor(now, settings.timezone)),
     ...openVoiceRows(guild, window.start, window.end, now),
   ];
   return { window, days, crews: scoreActivity(rows).slice(0, 10), settings };
@@ -404,7 +421,7 @@ export function leaderboard(guild, page = 7, now = Date.now()) {
 export function crewScoresSince(guild, start, now = Date.now()) {
   const { timezone } = fgSettings(guild.id);
   const rows = [
-    ...dailyRows(guild, dayKeyFor(start, timezone)),
+    ...dailyRows(guild, dayKeyFor(start, timezone), dayKeyFor(now, timezone)),
     ...openVoiceRows(guild, start, now + 1, now),
   ];
   return scoreActivity(rows);
@@ -414,14 +431,17 @@ export function memberActivity(guild, userId, days, now = Date.now()) {
   const { timezone } = fgSettings(guild.id);
   const window = pageWindow(days, now, timezone);
   const rows = [
-    ...dailyRows(guild, dayKeyFor(window.start, timezone)),
+    ...dailyRows(guild, dayKeyFor(window.start, timezone), dayKeyFor(now, timezone)),
     ...openVoiceRows(guild, window.start, window.end, now),
   ].filter((r) => r.user_id === userId);
+  // Stream/video are tracked separately and never inflate voice time.
   const totals = rows.reduce((acc, r) => {
     if (r.kind === 'message') acc.messages += r.amount;
-    else acc.voiceSeconds += r.amount;
+    else if (r.kind === 'voice') acc.voiceSeconds += r.amount;
+    else if (r.kind === 'stream') acc.streamSeconds += r.amount;
+    else if (r.kind === 'video') acc.videoSeconds += r.amount;
     return acc;
-  }, { messages: 0, voiceSeconds: 0 });
+  }, { messages: 0, voiceSeconds: 0, streamSeconds: 0, videoSeconds: 0 });
   return totals;
 }
 
@@ -437,19 +457,31 @@ export function memberCrewRank(guild, userId, ownerId, now = Date.now()) {
 }
 
 export function trackingHealth(guild, now = Date.now()) {
-  const staleSessions = listActiveVoiceSessions(guild.id)
+  const { timezone } = fgSettings(guild.id);
+  const sessions = listActiveVoiceSessions(guild.id);
+  const staleSessions = sessions
     .filter((s) => now - (s.last_seen_at ?? s.started_at) > 5 * 60_000).length;
-  return { staleSessions, drift: fgAggregateDrift(guild.id) };
+  const orphanSessions = guild.channels?.cache?.size
+    ? sessions.filter((s) => !guild.channels.cache.has(s.channel_id)).length
+    : 0;
+  return {
+    staleSessions, orphanSessions,
+    drift: fgAggregateDrift(guild.id, (at) => dayKeyFor(at, timezone)),
+  };
 }
 
 export function repairTracking(guild) {
   const { timezone } = fgSettings(guild.id);
   const events = rebuildFgDaily(guild.id, (at) => dayKeyFor(at, timezone));
-  return { events, drift: fgAggregateDrift(guild.id) };
+  return { events, drift: fgAggregateDrift(guild.id, (at) => dayKeyFor(at, timezone)) };
 }
 
 export function compactTracking(now = Date.now()) {
-  return pruneFgActivity(400 * 24 * 60 * 60 * 1000, now);
+  const retentionMs = 400 * 24 * 60 * 60 * 1000;
+  return {
+    events: pruneFgActivity(retentionMs, now),
+    intervals: pruneVoiceIntervals(retentionMs, now),
+  };
 }
 
 // --- Board rendering (Bleed style) ---

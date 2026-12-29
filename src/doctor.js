@@ -222,7 +222,8 @@ function trackingCheck(input) {
   if (!tracking) return check('Tracking', 'warn', 'Tracking health was not checked.', 'Run /doctor again; if it persists, run /fg repair confirm:true.');
   const problems = [];
   if (tracking.staleSessions) problems.push(`${tracking.staleSessions} stale open voice session(s)`);
-  if (tracking.drift?.length) problems.push(`aggregate drift in ${tracking.drift.map((d) => d.kind).join(', ')}`);
+  if (tracking.orphanSessions) problems.push(`${tracking.orphanSessions} voice session(s) in deleted channels`);
+  if (tracking.drift?.length) problems.push(`aggregate drift in ${[...new Set(tracking.drift.map((d) => d.kind))].join(', ')}`);
   if (tracking.tagDrift?.length) problems.push(`${tracking.tagDrift.length} tag streak mismatch(es) vs event log`);
   if (problems.length) {
     return check('Tracking', 'warn', `Tracking issues: ${problems.join('; ')}.`,

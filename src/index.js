@@ -19,7 +19,7 @@ import {
 import { handlePrefixMessage } from './prefixCommands.js';
 import { startIconCyclerService } from './iconCycler.js';
 import { handleOwnerLeft, handlePersonalRoleDeleted } from './personalRoles.js';
-import { handleVoiceStateUpdate, startVoiceAwardServices } from './voiceAwards.js';
+import { closeGuildVoiceSessions, closeVoiceSessionForMember, handleVoiceStateUpdate, startVoiceAwardServices, syncVoiceSessions } from './voiceAwards.js';
 import { handleVoiceAuditEntry } from './voiceAbuse.js';
 import {
   applyTop10VoicePermissions, applyVanityVoicePermissions, ensurePicLinkPerms,
@@ -367,7 +367,21 @@ client.on(Events.GuildStickerCreate, guardEvent('sticker-create', handleStickerC
 client.on(Events.GuildStickerDelete, guardEvent('sticker-delete', handleStickerDelete));
 client.on(Events.GuildStickerUpdate, guardEvent('sticker-update', handleStickerUpdate));
 client.on(Events.WebhooksUpdate, guardEvent('webhook-update', handleWebhookUpdate));
+client.on(Events.GuildDelete, (guild) => {
+  // Bot removed / guild deleted: close open voice sessions at their
+  // last heartbeat instead of orphaning them forever. (Outages fire
+  // GuildUnavailable, not this, and sync skips unavailable guilds.)
+  try { closeGuildVoiceSessions(guild); } catch (error) {
+    console.error('[voice-session]', { guildId: guild.id, action: 'guild-delete', error: error.message });
+  }
+});
+
 client.on(Events.GuildMemberRemove, async (member) => {
+  // Close any open voice session now instead of waiting for the
+  // heartbeat to notice (which would end it at the last heartbeat).
+  try { closeVoiceSessionForMember(member.guild, member.id); } catch (error) {
+    console.error('[voice-session]', { guildId: member.guild.id, userId: member.id, action: 'member-remove', error: error.message });
+  }
   try { await handleOwnerLeft(member.guild, member.id); } catch (error) {
     console.error('[personal-role]', { guildId: member.guild.id, userId: member.id, action: 'member-remove', error: error.message });
   }
@@ -409,6 +423,11 @@ async function shutdown(signal) {
     });
   }
   flushPendingLogsAndDms();
+  // Touch voice sessions so last-heartbeat/qualified counters are
+  // current at redeploy instead of up to a heartbeat stale.
+  for (const guild of client.guilds.cache.values()) {
+    await syncVoiceSessions(guild).catch(() => {});
+  }
   health?.close();
   await client.destroy().catch(() => {});
   flushDatabase();
@@ -432,6 +451,11 @@ client.on(Events.ShardReconnecting, () => {
 });
 client.on(Events.ShardResume, () => {
   for (const guild of client.guilds.cache.values()) {
+    // Reconcile voice sessions immediately after a gateway resume
+    // instead of waiting for the next heartbeat.
+    syncVoiceSessions(guild).catch((error) => {
+      console.error('[voice-session]', { guildId: guild.id, action: 'shard-resume-sync', outcome: 'failed', error: error.message });
+    });
     logEvent(client, guild, 'system', {
       title: 'Bot reconnected',
       summary: `The bot reconnected in **${guild.name}**.`,
